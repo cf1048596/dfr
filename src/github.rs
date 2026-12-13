@@ -3,7 +3,7 @@
 use crate::diff::{self, LineRef, Side};
 use crate::vcs::CommitInfo;
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,6 +35,7 @@ impl Event {
     }
 }
 
+#[derive(Clone)]
 pub struct Pr {
     pub number: u64,
     pub title: String,
@@ -168,6 +169,10 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
 pub struct Discussion {
     pub threads: Vec<Thread>,    // on lines of the diff, in GitHub's order
     pub conversation: Vec<Post>, // PR comments and review summaries, oldest first
+    pub pr_id: String,           // the PR's node id, which marking files viewed needs
+    // files you've ticked "Viewed" on GitHub, and not changed since: GitHub drops
+    // the tick (DISMISSED) when new commits touch a file
+    pub viewed: HashSet<String>,
 }
 
 // a comment on lines and its replies
@@ -192,6 +197,8 @@ const DISCUSSION_QUERY: &str = "
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      id
+      files(first: 100) { nodes { path viewerViewedState } }
       reviewThreads(first: 100) {
         nodes {
           path line diffSide isResolved originalLine originalStartLine
@@ -210,6 +217,9 @@ query($owner: String!, $name: String!, $number: Int!) {
 const DISCUSSION_JQ: &str = concat!(
     r#"def flat: gsub("\r"; "") | gsub("\n"; "\u001e"); "#,
     r#".data.repository.pullRequest | "#,
+    r#"(["I", .id] | join("\u001f")), "#,
+    r#"(.files.nodes[] | select(.viewerViewedState == "VIEWED") | ["F", .path] "#,
+    r#"| join("\u001f")), "#,
     r#"(.reviewThreads.nodes[] | "#,
     r#"(["T", .path, .diffSide, ((.line // "") | tostring), (.isResolved | tostring), "#,
     r#"((.originalLine // "") | tostring), ((.originalStartLine // "") | tostring), "#,
@@ -271,6 +281,10 @@ fn parse_discussion(output: &str) -> Discussion {
             ["C", state, author, at, body] => {
                 discussion.conversation.push(post(state, author, at, body));
             }
+            ["I", id] => discussion.pr_id = id.to_string(),
+            ["F", path] => {
+                discussion.viewed.insert(path.to_string());
+            }
             _ => {}
         }
     }
@@ -312,6 +326,7 @@ fn tidy_body(body: &str) -> String {
 }
 
 // a comment on lines of the PR's diff
+#[derive(Clone)]
 pub struct Inline {
     pub path: String,
     pub start: Option<LineRef>, // for comments on several lines
@@ -429,6 +444,29 @@ impl Gh {
             None,
         )?;
         Ok(parse_discussion(&output))
+    }
+
+    // tick or untick files' "Viewed" box on GitHub, all in one request
+    pub fn set_viewed(&self, pr_id: &str, mark: &[String], unmark: &[String]) -> Result<()> {
+        if mark.is_empty() && unmark.is_empty() {
+            return Ok(());
+        }
+        let calls: Vec<String> = mark
+            .iter()
+            .map(|path| ("markFileAsViewed", path))
+            .chain(unmark.iter().map(|path| ("unmarkFileAsViewed", path)))
+            .enumerate()
+            .map(|(i, (mutation, path))| {
+                format!(
+                    "f{i}: {mutation}(input: {{pullRequestId: {}, path: {}}}) {{ clientMutationId }}",
+                    json_string(pr_id),
+                    json_string(path)
+                )
+            })
+            .collect();
+        let query = format!("mutation {{ {} }}", calls.join(" "));
+        self.run(&["api", "graphql", "-f", &format!("query={query}")], None)?;
+        Ok(())
     }
 
     // a comment on the PR's conversation, as opposed to on its code. returns its url
@@ -745,6 +783,8 @@ mod tests {
             "P\x1fbob\x1f2026-12-10T16:00:00Z\x1fold",
             "C\x1fAPPROVED\x1fbob\x1f2026-12-11T00:00:00Z\x1flgtm",
             "C\x1fCOMMENTED\x1fcarol\x1f2026-12-09T00:00:00Z\x1ffirst",
+            "I\x1fPR_kw123",
+            "F\x1fsrc/a.rs",
         ]
         .join("\n");
         let d = parse_discussion(&output);
@@ -770,6 +810,8 @@ mod tests {
         // sorted by time
         assert_eq!(d.conversation[0].author, "carol");
         assert_eq!(d.conversation[1].state, "APPROVED");
+        assert_eq!(d.pr_id, "PR_kw123");
+        assert!(d.viewed.contains("src/a.rs") && d.viewed.len() == 1);
     }
 
     #[test]

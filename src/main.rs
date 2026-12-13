@@ -7,7 +7,7 @@ mod review;
 mod ui;
 mod vcs;
 
-use crate::app::{App, Outcome};
+use crate::app::{App, Msg, Outcome};
 use crate::vcs::Vcs;
 use anyhow::Result;
 use clap::Parser;
@@ -20,6 +20,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::{execute, terminal};
 use std::io::stdout;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 
 /// Review jj or git changes one step at a time: pick changes, comment on lines,
 /// check your comments, then confirm and export the review.
@@ -65,7 +66,8 @@ fn main() -> Result<()> {
     let path = args.path.unwrap_or_else(|| PathBuf::from("."));
     let repo = vcs::open(&path, force)?;
 
-    let mut app = App::new(repo, args.output);
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(repo, args.output, tx.clone());
     if args.working_copy {
         app.start_with_working_copy()?;
     } else if let Some(rev) = &args.rev {
@@ -87,7 +89,18 @@ fn main() -> Result<()> {
         );
     }
 
-    let result = run(&mut terminal, &mut app);
+    // keys and the like come in on a thread of their own, into the same channel as
+    // finished GitHub work, so neither waits on the other. started only now, as the
+    // keyboard check above reads from the terminal too
+    std::thread::spawn(move || {
+        while let Ok(event) = event::read() {
+            if tx.send(Msg::Input(event)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = run(&mut terminal, &mut app, &rx);
 
     if enhanced {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
@@ -106,21 +119,29 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>) -> Result<()> {
     while !app.quit {
         terminal.draw(|frame| ui::render(frame, app))?;
-        // slow work (fetching) runs after a draw, so "fetching…" is on screen meanwhile
-        if app.run_pending() {
-            continue;
-        }
-
-        match event::read()? {
-            // only presses, not releases (windows sends both)
-            Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
-            Event::Mouse(mouse) => app.on_mouse(mouse),
-            Event::Paste(text) => app.on_paste(&text),
-            _ => {}
+        // wait for something to happen, then take whatever else is already queued
+        // too, so a burst of keys is drawn once
+        let Ok(first) = rx.recv() else { break };
+        handle(app, first);
+        while !app.quit
+            && let Ok(msg) = rx.try_recv()
+        {
+            handle(app, msg);
         }
     }
     Ok(())
+}
+
+fn handle(app: &mut App, msg: Msg) {
+    match msg {
+        // only presses, not releases (windows sends both)
+        Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => app.on_key(key),
+        Msg::Input(Event::Mouse(mouse)) => app.on_mouse(mouse),
+        Msg::Input(Event::Paste(text)) => app.on_paste(&text),
+        Msg::Input(_) => {} // a resize: the next draw takes care of it
+        Msg::Done(id, done) => app.on_done(id, *done),
+    }
 }

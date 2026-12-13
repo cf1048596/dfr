@@ -1,7 +1,7 @@
 // the "GitHub PR" destination on the Finish page
 use super::App;
 use crate::diff::Side;
-use crate::github::{Event, Gh, Inline};
+use crate::github::{Event, Inline};
 use crate::review::{Anchor, Kind, format_comment};
 
 pub struct GithubReview {
@@ -26,20 +26,6 @@ impl GithubReview {
 }
 
 impl App {
-    // local changes: the PR number typed on the Finish page
-    pub(super) fn lookup_pr(&mut self, number: u64) {
-        match Gh::new(&self.repo.root).open(number) {
-            Ok((pr, _)) => {
-                self.pr_note.clear();
-                self.pr = Some(pr);
-            }
-            Err(err) => {
-                self.pr = None;
-                self.pr_note = format!("#{number}: {err:#}");
-            }
-        }
-    }
-
     pub fn set_dest(&mut self, dest: super::Dest) {
         self.dest = dest;
         if dest == super::Dest::GitHub && self.pr.is_none() {
@@ -118,67 +104,6 @@ impl App {
             inline_comments,
             replies,
         })
-    }
-
-    // the review, then each reply. if some replies don't go, only they're kept, so
-    // posting again just retries them
-    pub(super) fn post_review(&mut self) {
-        let (Some(pr), Some(review)) = (&self.pr, self.github_review()) else {
-            self.status = "no PR picked yet".into();
-            return;
-        };
-        let gh = Gh::new(&self.repo.root);
-        let number = pr.number;
-        let mut done = Vec::new();
-        if !review.is_empty(self.event) {
-            match gh.post(pr, self.event, &review.body, &review.inline) {
-                Ok(url) => done.push(format!(
-                    "review posted to #{number} ({} line comments): {url}",
-                    review.inline.len()
-                )),
-                Err(err) => {
-                    self.status = format!("couldn't post: {err:#}");
-                    return;
-                }
-            }
-        }
-
-        let mut failed = Vec::new();
-        let mut sent = 0;
-        for reply in &review.replies {
-            match gh.reply(number, reply.to, &reply.body) {
-                Ok(_) => sent += 1,
-                Err(err) => failed.push((reply.index, format!("{err:#}"))),
-            }
-        }
-        if sent > 0 {
-            done.push(crate::review::plural(sent, "reply") + " sent");
-        }
-
-        if failed.is_empty() {
-            self.review_done(format!("✓ {}", done.join(", ")));
-            return;
-        }
-        let keep: Vec<usize> = failed.iter().map(|(index, _)| *index).collect();
-        let comments = std::mem::take(&mut self.comments);
-        self.comments = comments
-            .into_iter()
-            .enumerate()
-            .filter(|(index, _)| keep.contains(index))
-            .map(|(_, comment)| comment)
-            .collect();
-        if !review.is_empty(self.event) {
-            // that part's on GitHub now
-            self.summary.clear();
-            self.event = Event::Comment;
-        }
-        self.refresh_comments();
-        done.push(format!(
-            "{} failed (kept, post again to retry): {}",
-            crate::review::plural(failed.len(), "reply"),
-            failed[0].1
-        ));
-        self.status = done.join(", ");
     }
 
     // what the preview shows when the review goes to GitHub

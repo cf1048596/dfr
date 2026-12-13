@@ -76,12 +76,21 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &mut App) {
         spans.push(Span::styled(title, style));
     }
 
-    let [tabs_area, repo_area] = Layout::horizontal([
+    // GitHub work going on in the background
+    let busy = app.busy_labels();
+    let busy_label = if busy.is_empty() {
+        String::new()
+    } else {
+        format!("⟳ {}  ", busy.join(" · "))
+    };
+    let [tabs_area, busy_area, repo_area] = Layout::horizontal([
         Constraint::Fill(1),
+        Constraint::Length(text::width(&busy_label) as u16),
         Constraint::Length(text::width(&repo_label) as u16),
     ])
     .areas(area);
     frame.render_widget(Line::from(spans), tabs_area);
+    frame.render_widget(Span::styled(busy_label, Color::Yellow), busy_area);
     frame.render_widget(
         Span::styled(repo_label, Style::new().fg(theme::ACCENT).bold()),
         repo_area,
@@ -291,15 +300,10 @@ fn render_help(frame: &mut Frame, page: Page) {
 }
 
 fn render_confirm_quit(frame: &mut Frame, app: &App) {
-    let count = app.comments.len();
-    let what = match count {
-        0 => "your summary".to_string(),
-        1 => "1 comment".to_string(),
-        n => format!("{n} comments"),
-    };
+    let warning = app.quit_warning().unwrap_or_default();
     let lines = vec![
         Line::raw(""),
-        Line::raw(format!("  Quit without exporting? {what} will be lost.")),
+        Line::raw(format!("  {}", text::truncate(&warning, 74))),
         Line::raw(""),
         Line::from(vec![
             Span::raw("  "),
@@ -309,7 +313,7 @@ fn render_confirm_quit(frame: &mut Frame, app: &App) {
             Span::raw(" stay (Tab to Finish to export)"),
         ]),
     ];
-    let area = centered(frame.area(), 60, 6);
+    let area = centered(frame.area(), 80, 6);
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(popup_block("Quit?")), area);
 }

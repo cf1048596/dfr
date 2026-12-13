@@ -1,15 +1,18 @@
 mod github;
+mod jobs;
+pub use jobs::Msg;
 mod keys;
 mod review;
 
 use crate::diff::{self, FileDiff};
 use crate::editor::TextInput;
-use crate::github::{Gh, PrSummary};
+use crate::github::PrSummary;
 use crate::review::{Anchor, Comment, ExportInfo, Kind};
 use crate::vcs::{DiffSpec, Repo};
 use anyhow::Result;
 use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::Sender;
 
 pub use review::Row;
 
@@ -93,15 +96,6 @@ pub enum EditTarget {
     Summary,
     OutputPath,
     PrNumber,
-}
-
-// slow work, run by the main loop after a draw so its "…" message shows
-pub enum Pending {
-    LoadPrs,
-    OpenPr(u64),   // review this PR
-    LookupPr(u64), // post local changes' review to this PR
-    Post,
-    SendChat, // chat_draft, to the PR's conversation
 }
 
 pub struct Editor {
@@ -193,7 +187,8 @@ pub struct App {
     prs_loaded: bool,
     pub select_cursor: usize,
     pub select_scroll: usize,
-    pending: Option<Pending>,
+    loading_prs: bool,
+    prs_stale: bool, // asked for again while loading: load once more after
 
     // what's being reviewed
     pub target: Option<Target>,
@@ -211,6 +206,16 @@ pub struct App {
     pub discussion_follow: bool,  // scroll to it on the next draw
     back_to_discussion: bool,     // a reply's editor was opened from the `t` view
     chat_draft: String,           // a conversation comment on its way, or kept after failing
+    github_viewed: HashSet<String>, // files ticked "Viewed" on GitHub when the PR was loaded
+
+    // GitHub work running on threads: see jobs.rs
+    tx: Sender<Msg>,
+    job_id: u64,
+    busy: Vec<(u64, String)>,               // running jobs, to show
+    opening: Option<u64>,                   // the PR being fetched to review
+    looking_up: Option<u64>,                // the PR a local review would go to
+    posting: HashMap<u64, jobs::Unposted>,  // reviews on their way, by PR
+    unposted: HashMap<u64, jobs::Unposted>, // ones that didn't go, until the PR's opened again
     pub thread_rows: HashMap<(usize, usize, usize), Vec<usize>>, // diff line -> threads on it
 
     // review page
@@ -244,7 +249,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(repo: Repo, output_path: String) -> Self {
+    pub fn new(repo: Repo, output_path: String, tx: Sender<Msg>) -> Self {
         let mut app = App {
             repo,
             page: Page::Select,
@@ -258,7 +263,8 @@ impl App {
             prs_loaded: false,
             select_cursor: 0,
             select_scroll: 0,
-            pending: None,
+            loading_prs: false,
+            prs_stale: false,
             target: None,
             target_label: String::new(),
             commits: Vec::new(),
@@ -274,6 +280,14 @@ impl App {
             discussion_follow: false,
             back_to_discussion: false,
             chat_draft: String::new(),
+            github_viewed: HashSet::new(),
+            tx,
+            job_id: 0,
+            busy: Vec::new(),
+            opening: None,
+            looking_up: None,
+            posting: HashMap::new(),
+            unposted: HashMap::new(),
             thread_rows: HashMap::new(),
             files: Vec::new(),
             viewed: HashSet::new(),
@@ -299,7 +313,7 @@ impl App {
             pr_note: String::new(),
             event: crate::github::Event::Comment,
         };
-        app.load_prs_soon();
+        app.load_prs();
         app
     }
 
@@ -331,106 +345,10 @@ impl App {
         Ok(())
     }
 
-    // the PR list is fetched after the next draw, so "loading…" shows meanwhile
-    fn load_prs_soon(&mut self) {
-        if self.pending.is_none() {
-            self.prs_note = "loading open pull requests…".into();
-            self.pending = Some(Pending::LoadPrs);
-        }
-    }
-
-    fn load_prs(&mut self) {
-        self.prs_loaded = true;
-        match Gh::new(&self.repo.root).list() {
-            Ok(prs) => {
-                self.prs_note = if prs.is_empty() {
-                    "no open pull requests".into()
-                } else {
-                    String::new()
-                };
-                self.prs = prs;
-            }
-            Err(err) => {
-                self.prs.clear();
-                self.prs_note = format!("{err:#}");
-            }
-        }
-        self.select_cursor = self.select_cursor.min(self.prs.len().saturating_sub(1));
-    }
-
     pub fn open_selected_pr(&mut self) {
         if let Some(pr) = self.prs.get(self.select_cursor) {
-            self.status = format!("loading #{}…", pr.number);
-            self.pending = Some(Pending::OpenPr(pr.number));
-        }
-    }
-
-    // fetch a PR's diff from GitHub and review it: if you've reviewed it before and
-    // it's only had commits added since, just those to start with
-    fn open_pr(&mut self, number: u64) {
-        let same = matches!(self.target, Some(Target::Pr(n)) if n == number);
-        let gh = Gh::new(&self.repo.root);
-        match gh.open(number) {
-            Ok((pr, text)) => {
-                let reviewed_at = self
-                    .prs
-                    .iter()
-                    .find(|summary| summary.number == number)
-                    .and_then(|summary| summary.last_review.as_ref())
-                    .filter(|review| review.by_me && !review.commit.is_empty())
-                    .map(|review| review.commit.clone())
-                    .filter(|commit| *commit != pr.head_oid);
-                self.since_note.clear();
-                self.since_tag = "";
-                self.since_review = reviewed_at.and_then(|base| {
-                    let short = &base[..base.len().min(7)];
-                    match gh.since(&base, &pr.head_oid) {
-                        Ok(Some(diff)) => Some(SinceReview {
-                            commits: commits_after(&pr.commits, &base),
-                            base,
-                            diff,
-                        }),
-                        Ok(None) => {
-                            self.since_tag = "force-pushed since your review";
-                            self.since_note = format!(
-                                "force-pushed since your review on {short}: showing everything"
-                            );
-                            None
-                        }
-                        Err(err) => {
-                            self.since_tag = "couldn't get what's new since your review";
-                            self.since_note = format!(
-                                "couldn't get the changes since your review on {short}, \
-                                 showing everything: {err:#}"
-                            );
-                            None
-                        }
-                    }
-                });
-                if !same {
-                    self.show_all = false;
-                }
-                self.pr_diff = text;
-                if !same {
-                    self.discussion_scroll = 0;
-                    self.discussion_cursor = 0;
-                    self.chat_draft.clear();
-                }
-                self.load_discussion(&gh, number);
-                self.target_label = format!("#{} {}", pr.number, pr.title);
-                self.target = Some(Target::Pr(number));
-                self.pr = Some(pr);
-                self.show_pr_diff(same);
-                if !self.since_note.is_empty() {
-                    self.status = self.since_note.clone();
-                }
-                self.pr_note.clear();
-                self.dest = Dest::GitHub; // it's a PR, so that's where the review goes
-                if self.page == Page::Select {
-                    self.page = Page::Review;
-                }
-            }
-            Err(err) => self.status = format!("couldn't load #{number}: {err:#}"),
+            let number = pr.number;
+            self.open_pr(number);
         }
     }
 
@@ -514,22 +432,6 @@ impl App {
         self.open_editor(target);
     }
 
-    // not worth failing the PR over: say so and carry on without it
-    fn load_discussion(&mut self, gh: &Gh, number: u64) {
-        match gh.discussion(number) {
-            Ok(discussion) => {
-                self.discussion = discussion;
-                self.discussion_note.clear();
-            }
-            Err(err) => {
-                self.discussion = Default::default();
-                self.discussion_note = format!("couldn't load the discussion: {err:#}");
-            }
-        }
-        let len = self.discussion.conversation.len() + self.discussion.threads.len();
-        self.discussion_cursor = self.discussion_cursor.min(len.saturating_sub(1));
-    }
-
     // what the `t` view has selected: conversation first, then the threads
     pub fn selected_said(&self) -> Option<Said> {
         let posts = self.discussion.conversation.len();
@@ -569,29 +471,6 @@ impl App {
         self.open_editor(EditTarget::Conversation);
         if let Modal::Editor(editor) = &mut self.modal {
             editor.input = TextInput::new(&text);
-        }
-    }
-
-    fn send_chat(&mut self) {
-        let Some(Target::Pr(number)) = self.target else {
-            return;
-        };
-        let body = std::mem::take(&mut self.chat_draft);
-        let gh = Gh::new(&self.repo.root);
-        match gh.comment(number, &body) {
-            Ok(url) => {
-                self.load_discussion(&gh, number);
-                self.place_threads();
-                self.refresh_comments();
-                // show it where it landed
-                self.discussion_cursor = self.discussion.conversation.len().saturating_sub(1);
-                self.discussion_follow = true;
-                self.status = format!("✓ sent to #{number}'s conversation: {url}");
-            }
-            Err(err) => {
-                self.chat_draft = body;
-                self.status = format!("couldn't send it (kept, T to try again): {err:#}");
-            }
         }
     }
 
@@ -741,7 +620,7 @@ impl App {
             return;
         }
         if page == Page::Select && !self.prs_loaded {
-            self.load_prs_soon();
+            self.load_prs();
         }
         if page == Page::Finish {
             self.field = Field::Export;
@@ -759,13 +638,14 @@ impl App {
     // `r`: the PR list on Select, otherwise the diff being reviewed
     fn reload(&mut self) {
         if self.page == Page::Select {
-            self.load_prs_soon();
+            self.load_prs();
             return;
         }
         match &self.target {
             Some(Target::Pr(number)) => {
+                let number = *number;
+                self.open_pr(number);
                 self.status = format!("reloading #{number}…");
-                self.pending = Some(Pending::OpenPr(*number));
             }
             Some(Target::Local(spec)) => match self.repo.diff(spec) {
                 Ok(text) => {
@@ -779,21 +659,6 @@ impl App {
         }
     }
 
-    // slow work (gh calls), run by the main loop after a draw
-    pub fn run_pending(&mut self) -> bool {
-        let Some(pending) = self.pending.take() else {
-            return false;
-        };
-        match pending {
-            Pending::LoadPrs => self.load_prs(),
-            Pending::OpenPr(number) => self.open_pr(number),
-            Pending::LookupPr(number) => self.lookup_pr(number),
-            Pending::Post => self.post_review(),
-            Pending::SendChat => self.send_chat(),
-        }
-        true
-    }
-
     // "#123 fix the parser", "uncommitted changes", "main..feature"
     pub fn scope(&self) -> String {
         if self.target.is_none() {
@@ -803,13 +668,11 @@ impl App {
     }
 
     pub fn has_unsaved_work(&self) -> bool {
-        !self.comments.is_empty()
-            || !self.summary.trim().is_empty()
-            || !self.chat_draft.trim().is_empty()
+        !self.comments.is_empty() || !self.summary.trim().is_empty()
     }
 
     pub fn request_quit(&mut self) {
-        if self.has_unsaved_work() {
+        if self.quit_warning().is_some() {
             self.modal = Modal::ConfirmQuit;
         } else {
             self.quit = true;
@@ -864,8 +727,7 @@ impl App {
                 self.status =
                     "GitHub needs some text to request changes: s writes a summary".into();
             } else {
-                self.status = "posting the review…".into();
-                self.pending = Some(Pending::Post);
+                self.post_review();
             }
             return;
         }
@@ -941,7 +803,7 @@ impl App {
         self.dest = Dest::Clipboard;
         self.event = crate::github::Event::Comment;
         self.page = Page::Select;
-        self.load_prs_soon();
+        self.load_prs();
         self.status = message;
     }
 
@@ -1052,14 +914,12 @@ impl App {
                     return;
                 }
                 self.chat_draft = text;
-                self.status = "sending…".into();
-                self.pending = Some(Pending::SendChat);
+                self.send_chat();
             }
             EditTarget::OutputPath => self.output_path = text.trim().to_string(),
             EditTarget::PrNumber => match text.trim().trim_start_matches('#').parse() {
                 Ok(number) => {
-                    self.pr_note = format!("looking up #{number}…");
-                    self.pending = Some(Pending::LookupPr(number));
+                    self.lookup_pr(number);
                 }
                 Err(_) => self.status = "that's not a PR number".into(),
             },
