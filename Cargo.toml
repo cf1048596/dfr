@@ -1,0 +1,15 @@
+[package]
+name = "dfr"
+version = "0.1.0"
+edition = "2024"
+description = "Step-by-step terminal code review for jj and git: pick changes, comment on lines, confirm and export"
+license = "MIT"
+readme = "README.md"
+keywords = ["git", "jj", "tui", "code-review", "ratatui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.30"
+unicode-width = "0.2"
