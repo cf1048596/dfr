@@ -89,6 +89,7 @@ pub enum EditTarget {
         code: Vec<(char, String)>,
     },
     Comment(usize),
+    Conversation, // a message on the PR's conversation, sent as soon as it's saved
     Summary,
     OutputPath,
     PrNumber,
@@ -100,6 +101,7 @@ pub enum Pending {
     OpenPr(u64),   // review this PR
     LookupPr(u64), // post local changes' review to this PR
     Post,
+    SendChat, // chat_draft, to the PR's conversation
 }
 
 pub struct Editor {
@@ -147,6 +149,12 @@ fn commits_after(commits: &[crate::vcs::CommitInfo], base: &str) -> Vec<crate::v
         Some(index) => commits[index + 1..].to_vec(),
         None => commits.to_vec(),
     }
+}
+
+// something said on the PR, by its index in the conversation or the threads
+pub enum Said {
+    Post(usize),
+    Thread(usize),
 }
 
 // where a comment sits in the current diff
@@ -202,6 +210,7 @@ pub struct App {
     pub discussion_cursor: usize, // the thread `R` answers in the `t` view
     pub discussion_follow: bool,  // scroll to it on the next draw
     back_to_discussion: bool,     // a reply's editor was opened from the `t` view
+    chat_draft: String,           // a conversation comment on its way, or kept after failing
     pub thread_rows: HashMap<(usize, usize, usize), Vec<usize>>, // diff line -> threads on it
 
     // review page
@@ -264,6 +273,7 @@ impl App {
             discussion_cursor: 0,
             discussion_follow: false,
             back_to_discussion: false,
+            chat_draft: String::new(),
             thread_rows: HashMap::new(),
             files: Vec::new(),
             viewed: HashSet::new(),
@@ -401,24 +411,12 @@ impl App {
                     self.show_all = false;
                 }
                 self.pr_diff = text;
-                // not worth failing the PR over: say so and carry on without it
-                match gh.discussion(number) {
-                    Ok(discussion) => {
-                        self.discussion = discussion;
-                        self.discussion_note.clear();
-                    }
-                    Err(err) => {
-                        self.discussion = Default::default();
-                        self.discussion_note = format!("couldn't load the discussion: {err:#}");
-                    }
-                }
                 if !same {
                     self.discussion_scroll = 0;
                     self.discussion_cursor = 0;
+                    self.chat_draft.clear();
                 }
-                self.discussion_cursor = self
-                    .discussion_cursor
-                    .min(self.discussion.threads.len().saturating_sub(1));
+                self.load_discussion(&gh, number);
                 self.target_label = format!("#{} {}", pr.number, pr.title);
                 self.target = Some(Target::Pr(number));
                 self.pr = Some(pr);
@@ -516,9 +514,90 @@ impl App {
         self.open_editor(target);
     }
 
-    // in the `t` view: n/p between threads
+    // not worth failing the PR over: say so and carry on without it
+    fn load_discussion(&mut self, gh: &Gh, number: u64) {
+        match gh.discussion(number) {
+            Ok(discussion) => {
+                self.discussion = discussion;
+                self.discussion_note.clear();
+            }
+            Err(err) => {
+                self.discussion = Default::default();
+                self.discussion_note = format!("couldn't load the discussion: {err:#}");
+            }
+        }
+        let len = self.discussion.conversation.len() + self.discussion.threads.len();
+        self.discussion_cursor = self.discussion_cursor.min(len.saturating_sub(1));
+    }
+
+    // what the `t` view has selected: conversation first, then the threads
+    pub fn selected_said(&self) -> Option<Said> {
+        let posts = self.discussion.conversation.len();
+        let i = self.discussion_cursor;
+        if i < posts {
+            Some(Said::Post(i))
+        } else if i - posts < self.discussion.threads.len() {
+            Some(Said::Thread(i - posts))
+        } else {
+            None
+        }
+    }
+
+    // `T`, or `c` in the `t` view: write in the PR's conversation. with a post, it's
+    // quoted and its author mentioned, which is how a reply goes there
+    pub fn new_chat(&mut self, quote: Option<usize>) {
+        if !self.reviewing_pr() {
+            self.status = "only pull requests have a conversation to write in".into();
+            return;
+        }
+        let text = match quote.and_then(|i| self.discussion.conversation.get(i)) {
+            Some(post) => {
+                const MAX_QUOTED: usize = 6;
+                let lines: Vec<&str> = post.body.lines().collect();
+                let mut quoted: String = lines
+                    .iter()
+                    .take(MAX_QUOTED)
+                    .map(|line| format!("> {line}\n"))
+                    .collect();
+                if lines.len() > MAX_QUOTED {
+                    quoted.push_str("> …\n");
+                }
+                format!("{quoted}\n@{} ", post.author)
+            }
+            None => self.chat_draft.clone(),
+        };
+        self.open_editor(EditTarget::Conversation);
+        if let Modal::Editor(editor) = &mut self.modal {
+            editor.input = TextInput::new(&text);
+        }
+    }
+
+    fn send_chat(&mut self) {
+        let Some(Target::Pr(number)) = self.target else {
+            return;
+        };
+        let body = std::mem::take(&mut self.chat_draft);
+        let gh = Gh::new(&self.repo.root);
+        match gh.comment(number, &body) {
+            Ok(url) => {
+                self.load_discussion(&gh, number);
+                self.place_threads();
+                self.refresh_comments();
+                // show it where it landed
+                self.discussion_cursor = self.discussion.conversation.len().saturating_sub(1);
+                self.discussion_follow = true;
+                self.status = format!("✓ sent to #{number}'s conversation: {url}");
+            }
+            Err(err) => {
+                self.chat_draft = body;
+                self.status = format!("couldn't send it (kept, T to try again): {err:#}");
+            }
+        }
+    }
+
+    // in the `t` view: n/p between what's been said
     pub fn move_discussion_cursor(&mut self, delta: isize) {
-        let len = self.discussion.threads.len();
+        let len = self.discussion.conversation.len() + self.discussion.threads.len();
         if len == 0 {
             return;
         }
@@ -529,13 +608,22 @@ impl App {
 
     // `R` there: answer the selected thread, then come back
     pub fn reply_from_discussion(&mut self) {
-        if self.discussion.threads.is_empty() {
-            self.status = "no threads to reply to".into();
-            self.modal = Modal::Discussion;
-            return;
-        }
         self.back_to_discussion = true;
-        self.reply_to_thread(self.discussion_cursor);
+        match self.selected_said() {
+            Some(Said::Thread(index)) => self.reply_to_thread(index),
+            Some(Said::Post(index)) => self.new_chat(Some(index)),
+            None => self.new_chat(None),
+        }
+        if !matches!(self.modal, Modal::Editor(_)) {
+            self.back_to_discussion = false;
+            self.modal = Modal::Discussion;
+        }
+    }
+
+    // `c` there: a new comment on the conversation, then back
+    pub fn chat_from_discussion(&mut self) {
+        self.back_to_discussion = true;
+        self.new_chat(None);
         if !matches!(self.modal, Modal::Editor(_)) {
             self.back_to_discussion = false;
             self.modal = Modal::Discussion;
@@ -544,9 +632,12 @@ impl App {
 
     // enter there: show the selected thread in the diff
     pub fn jump_to_thread(&mut self) {
-        let Some(thread) = self.discussion.threads.get(self.discussion_cursor) else {
+        let Some(Said::Thread(index)) = self.selected_said() else {
+            self.status = "that's on the conversation, not on a line (R to reply to it)".into();
+            self.modal = Modal::Discussion;
             return;
         };
+        let thread = &self.discussion.threads[index];
         let Some((f, h, l)) = self.thread_row(thread.id) else {
             self.status =
                 "that thread isn't on a line of this diff (outdated, or press a for everything)"
@@ -698,6 +789,7 @@ impl App {
             Pending::OpenPr(number) => self.open_pr(number),
             Pending::LookupPr(number) => self.lookup_pr(number),
             Pending::Post => self.post_review(),
+            Pending::SendChat => self.send_chat(),
         }
         true
     }
@@ -711,7 +803,9 @@ impl App {
     }
 
     pub fn has_unsaved_work(&self) -> bool {
-        !self.comments.is_empty() || !self.summary.trim().is_empty()
+        !self.comments.is_empty()
+            || !self.summary.trim().is_empty()
+            || !self.chat_draft.trim().is_empty()
     }
 
     pub fn request_quit(&mut self) {
@@ -875,6 +969,17 @@ impl App {
                 "Overall summary".to_string(),
                 Vec::new(),
             ),
+            EditTarget::Conversation => (
+                String::new(), // new_chat fills it in
+                Kind::Note,
+                match self.target {
+                    Some(Target::Pr(number)) => {
+                        format!("#{number}'s conversation · enter sends it right away")
+                    }
+                    _ => "Conversation".to_string(),
+                },
+                Vec::new(),
+            ),
             EditTarget::OutputPath => (
                 self.output_path.clone(),
                 Kind::Note,
@@ -940,6 +1045,16 @@ impl App {
                 self.status = "comment updated".into();
             }
             EditTarget::Summary => self.summary = text,
+            EditTarget::Conversation => {
+                if text.trim().is_empty() {
+                    self.chat_draft.clear();
+                    self.status = "empty message discarded".into();
+                    return;
+                }
+                self.chat_draft = text;
+                self.status = "sending…".into();
+                self.pending = Some(Pending::SendChat);
+            }
             EditTarget::OutputPath => self.output_path = text.trim().to_string(),
             EditTarget::PrNumber => match text.trim().trim_start_matches('#').parse() {
                 Ok(number) => {

@@ -61,6 +61,7 @@ impl App {
                         self.move_discussion_cursor(-1);
                     }
                     KeyCode::Char('R' | 'r') => return self.reply_from_discussion(),
+                    KeyCode::Char('c' | 'T') => return self.chat_from_discussion(),
                     KeyCode::Enter | KeyCode::Char('o') => return self.jump_to_thread(),
                     KeyCode::Esc | KeyCode::Char('q' | 't') => return,
                     _ => {}
@@ -107,6 +108,7 @@ impl App {
             }
             KeyCode::Char('r') if !ctrl => return self.reload(),
             KeyCode::Char('t') if self.page != Page::Select => return self.open_discussion(),
+            KeyCode::Char('T') if self.page != Page::Select => return self.new_chat(None),
             _ => {}
         }
 

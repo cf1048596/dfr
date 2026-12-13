@@ -108,6 +108,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("j/k", "scroll"),
             ("n/p", "thread"),
             ("R", "reply"),
+            ("c", "new comment"),
             ("enter", "show in diff"),
             ("esc", "close"),
         ],
@@ -204,8 +205,9 @@ const HELP_GLOBAL: &[(&str, &str)] = &[
     ("r", "reload from the repo"),
     (
         "t",
-        "PR: what's been said (n/p thread, R reply, enter show)",
+        "PR: what's been said (n/p move, R reply, c comment, enter show)",
     ),
+    ("T", "PR: write in the conversation (sends right away)"),
     ("q  Ctrl-C", "quit"),
 ];
 

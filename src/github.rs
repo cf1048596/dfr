@@ -431,6 +431,25 @@ impl Gh {
         Ok(parse_discussion(&output))
     }
 
+    // a comment on the PR's conversation, as opposed to on its code. returns its url
+    pub fn comment(&self, number: u64, body: &str) -> Result<String> {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments");
+        let url = self.run(
+            &[
+                "api",
+                "--method",
+                "POST",
+                &endpoint,
+                "-f",
+                &format!("body={body}"),
+                "--jq",
+                ".html_url",
+            ],
+            None,
+        )?;
+        Ok(url.trim().to_string())
+    }
+
     // answer in a thread, after its first comment. returns the reply's url
     pub fn reply(&self, number: u64, to: u64, body: &str) -> Result<String> {
         let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments/{to}/replies");

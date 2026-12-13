@@ -182,9 +182,15 @@ fn all_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     if d.conversation.is_empty() {
         lines.push(Line::styled("   nothing yet", theme::DIM));
     }
-    for post in &d.conversation {
+    let mut starts = Vec::new();
+    for (index, post) in d.conversation.iter().enumerate() {
         lines.push(Line::raw(""));
-        let mut spans = vec![Span::raw("   ")];
+        starts.push(lines.len());
+        let selected = index == app.discussion_cursor;
+        let mut spans = vec![Span::styled(
+            if selected { " ▶ " } else { "   " },
+            theme::ACCENT,
+        )];
         spans.extend(post_header(post, now));
         lines.push(Line::from(spans));
         body_lines(&mut lines, &post.body, 5, width);
@@ -195,11 +201,10 @@ fn all_lines(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     if d.threads.is_empty() {
         lines.push(Line::styled("   none", theme::DIM));
     }
-    let mut starts = Vec::new();
     for (index, thread) in d.threads.iter().enumerate() {
         lines.push(Line::raw(""));
         starts.push(lines.len());
-        let selected = index == app.discussion_cursor;
+        let selected = d.conversation.len() + index == app.discussion_cursor;
         let (no, outdated) = match thread.line {
             Some(at) => (at.no, false),
             None => (thread.original_line, true),
