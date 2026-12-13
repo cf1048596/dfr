@@ -51,6 +51,10 @@ dfr  -r main..feature        # review a git range, or any jj revset, instead
 | `j` `k` | move |
 | `enter` | review the PR |
 | `r` | refresh the list |
+| `/` | filter by author: `alice bob` shows only theirs, `-dependabot` hides one |
+| `a` | only PRs by this PR's author (press again to show everyone) |
+| `x` | hide PRs by this PR's author |
+| `esc` | clear the author filter |
 
 | Review | |
 |---|---|

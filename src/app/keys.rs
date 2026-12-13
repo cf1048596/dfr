@@ -121,7 +121,7 @@ impl App {
     }
 
     fn on_select_key(&mut self, key: KeyEvent) {
-        let last = self.prs.len().saturating_sub(1);
+        let last = self.shown.len().saturating_sub(1);
         let cursor = &mut self.select_cursor;
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => *cursor = (*cursor + 1).min(last),
@@ -131,6 +131,10 @@ impl App {
             KeyCode::PageDown => *cursor = (*cursor + 10).min(last),
             KeyCode::PageUp => *cursor = cursor.saturating_sub(10),
             KeyCode::Enter | KeyCode::Char(' ') => self.open_selected_pr(),
+            KeyCode::Char('/') => self.open_editor(EditTarget::AuthorFilter),
+            KeyCode::Char('a') => self.only_cursor_author(),
+            KeyCode::Char('x') => self.hide_cursor_author(),
+            KeyCode::Esc => self.set_author_filter(Default::default()),
             _ => {}
         }
     }
@@ -290,7 +294,7 @@ impl App {
                 };
                 match self.page {
                     Page::Select => {
-                        let last = self.prs.len().saturating_sub(1) as isize;
+                        let last = self.shown.len().saturating_sub(1) as isize;
                         self.select_cursor =
                             (self.select_cursor as isize + delta).clamp(0, last) as usize;
                     }

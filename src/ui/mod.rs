@@ -226,6 +226,10 @@ fn page_help(page: Page) -> &'static [(&'static str, &'static str)] {
             ("j k  ↑ ↓", "move"),
             ("enter", "review this pull request"),
             ("r", "refresh the list"),
+            ("/", "filter by author: alice bob -dependabot"),
+            ("a", "only this PR's author (again shows everyone)"),
+            ("x", "hide this PR's author"),
+            ("esc", "clear the author filter"),
             ("g G", "top / bottom"),
             ("mouse", "click a PR, click again to open it"),
         ],
@@ -419,6 +423,7 @@ fn render_editor(frame: &mut Frame, editor: &Editor) {
             crate::app::EditTarget::Summary => "an overall note for the top of the review",
             crate::app::EditTarget::OutputPath => "review.md",
             crate::app::EditTarget::PrNumber => "123",
+            crate::app::EditTarget::AuthorFilter => "alice bob -dependabot",
             _ => "what should change here?",
         };
         frame.render_widget(Span::styled(placeholder, theme::DIM), box_inner);

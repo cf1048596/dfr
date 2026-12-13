@@ -87,6 +87,7 @@ impl App {
     fn prs_loaded(&mut self, result: Result<Vec<PrSummary>>) {
         self.loading_prs = false;
         self.prs_loaded = true;
+        let selected = self.selected_pr().map(|pr| pr.number);
         match result {
             Ok(prs) => {
                 self.prs_note = if prs.is_empty() {
@@ -101,7 +102,7 @@ impl App {
                 self.prs_note = format!("{err:#}");
             }
         }
-        self.select_cursor = self.select_cursor.min(self.prs.len().saturating_sub(1));
+        self.refilter(selected);
         if std::mem::take(&mut self.prs_stale) {
             self.load_prs();
         }

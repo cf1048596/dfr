@@ -1,3 +1,4 @@
+mod filter;
 mod github;
 mod jobs;
 pub use jobs::Msg;
@@ -14,6 +15,7 @@ use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 
+pub use filter::AuthorFilter;
 pub use review::Row;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +98,7 @@ pub enum EditTarget {
     Summary,
     OutputPath,
     PrNumber,
+    AuthorFilter,
 }
 
 pub struct Editor {
@@ -115,7 +118,10 @@ impl Editor {
     }
 
     pub fn multiline(&self) -> bool {
-        !matches!(self.target, EditTarget::OutputPath | EditTarget::PrNumber)
+        !matches!(
+            self.target,
+            EditTarget::OutputPath | EditTarget::PrNumber | EditTarget::AuthorFilter
+        )
     }
 }
 
@@ -185,7 +191,9 @@ pub struct App {
     pub prs: Vec<PrSummary>,
     pub prs_note: String, // "loading…", an error, or why the list is empty
     prs_loaded: bool,
-    pub select_cursor: usize,
+    pub author_filter: AuthorFilter,
+    pub shown: Vec<usize>, // the PRs the filter lets through, as indexes into prs
+    pub select_cursor: usize, // into shown
     pub select_scroll: usize,
     loading_prs: bool,
     prs_stale: bool, // asked for again while loading: load once more after
@@ -261,6 +269,8 @@ impl App {
             prs: Vec::new(),
             prs_note: String::new(),
             prs_loaded: false,
+            author_filter: AuthorFilter::default(),
+            shown: Vec::new(),
             select_cursor: 0,
             select_scroll: 0,
             loading_prs: false,
@@ -346,7 +356,7 @@ impl App {
     }
 
     pub fn open_selected_pr(&mut self) {
-        if let Some(pr) = self.prs.get(self.select_cursor) {
+        if let Some(pr) = self.selected_pr() {
             let number = pr.number;
             self.open_pr(number);
         }
@@ -848,6 +858,12 @@ impl App {
                 "Write the review to".to_string(),
                 Vec::new(),
             ),
+            EditTarget::AuthorFilter => (
+                self.author_filter.to_string(),
+                Kind::Note,
+                "Filter by author · -name hides one, empty shows everyone".to_string(),
+                Vec::new(),
+            ),
             EditTarget::PrNumber => (
                 self.pr
                     .as_ref()
@@ -923,6 +939,7 @@ impl App {
                 }
                 Err(_) => self.status = "that's not a PR number".into(),
             },
+            EditTarget::AuthorFilter => self.set_author_filter(AuthorFilter::parse(&text)),
         }
     }
 

@@ -19,9 +19,15 @@ const WIDTH_FOR_BRANCH: usize = 130;
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let [header, list] = Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(area);
 
-    let count = match app.prs.len() {
-        0 => String::new(),
-        n => format!("{n} open"),
+    let count = match (app.prs.len(), app.shown.len()) {
+        (0, _) => String::new(),
+        (all, shown) if shown == all => format!("{all} open"),
+        (all, shown) => format!("{shown} of {all} open"),
+    };
+    let filter = if app.author_filter.is_empty() {
+        String::new()
+    } else {
+        format!("   author: {}", app.author_filter)
     };
     let reviewing = match (&app.target, app.target.is_some()) {
         (Some(Target::Local(_)), _) => format!("   reviewing {}", app.scope()),
@@ -33,10 +39,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::raw(" "),
                 Span::styled("Pull requests", Style::new().bold()),
                 Span::styled(format!("   {count}"), theme::DIM),
+                Span::styled(filter, Color::Cyan),
                 Span::styled(reviewing, Style::new().fg(theme::ACCENT)),
             ]),
             Line::styled(
-                " enter reviews one, r refreshes · status is your last review, or the latest by anyone",
+                " enter reviews one, r refreshes, / a x filter by author · status is your last review, or the latest by anyone",
                 theme::DIM,
             ),
         ]),
@@ -45,8 +52,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
 
     app.hits.list = list;
     app.hits.list_rows.clear();
-    if app.prs.is_empty() {
-        let note = if app.prs_note.is_empty() {
+    if app.shown.is_empty() {
+        let note = if !app.prs.is_empty() {
+            "no open pull requests by these authors · esc clears the filter"
+        } else if app.prs_note.is_empty() {
             "no open pull requests"
         } else {
             &app.prs_note
@@ -72,9 +81,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let now = vcs::now();
     let width = list.width as usize;
     let number_width = app
-        .prs
+        .shown
         .iter()
-        .map(|pr| pr.number.to_string().len() + 1)
+        .map(|&i| app.prs[i].number.to_string().len() + 1)
         .max()
         .unwrap_or(4);
     let open_number = match app.target {
@@ -83,8 +92,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
 
     for (offset, (index, pr)) in app
-        .prs
+        .shown
         .iter()
+        .map(|&i| &app.prs[i])
         .enumerate()
         .skip(app.select_scroll)
         .take(height)
