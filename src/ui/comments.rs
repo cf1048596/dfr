@@ -1,4 +1,4 @@
-use super::{text, theme};
+use super::{markdown, text, theme};
 use crate::app::App;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -56,7 +56,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         0 => 0,
         n => n.min(8) + usize::from(n > 8) + 1, // + "… more" + blank line
     };
-    let text_lines = text::word_wrap(&selected.text, body.width.saturating_sub(4) as usize).len();
+    let text_lines = markdown::height(&selected.text, body.width.saturating_sub(4) as usize);
     let detail_height = ((code_lines + text_lines + 2) as u16).clamp(4, (body.height / 2).max(4));
     let [list, detail] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(detail_height)]).areas(body);
@@ -166,9 +166,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         lines.push(Line::raw(""));
     }
     lines.extend(
-        text::word_wrap(&comment.text, inner_width)
+        markdown::rows(&comment.text, inner_width, Style::new())
             .into_iter()
-            .map(|row| Line::raw(format!(" {row}"))),
+            .map(|row| Line::from([vec![Span::raw(" ")], row].concat())),
     );
     frame.render_widget(Paragraph::new(lines), inner);
 }

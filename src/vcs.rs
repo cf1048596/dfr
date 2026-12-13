@@ -36,6 +36,27 @@ pub enum DiffSpec {
     },
 }
 
+// a commit in what's being reviewed, for the header over the diff
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommitInfo {
+    pub short: String,
+    pub headline: String,
+    pub body: String,
+}
+
+impl CommitInfo {
+    // split a full message into its first line and the rest
+    pub fn new(short: &str, message: &str) -> Self {
+        let message = message.trim();
+        let (headline, body) = message.split_once('\n').unwrap_or((message, ""));
+        CommitInfo {
+            short: short.to_string(),
+            headline: headline.trim().to_string(),
+            body: body.trim().to_string(),
+        }
+    }
+}
+
 pub fn open(path: &Path, force: Option<Vcs>) -> Result<Repo> {
     let (vcs, root) = find_repo_root(path, force)?;
     Ok(Repo { vcs, root })
@@ -92,6 +113,48 @@ impl Repo {
             base,
             newest: Some(commit),
         })
+    }
+
+    // the commits a diff covers, oldest first. uncommitted git changes have none
+    pub fn commits(&self, spec: &DiffSpec) -> Result<Vec<CommitInfo>> {
+        let output = match spec {
+            DiffSpec::Jj(revset) => jj(
+                &self.root,
+                &[
+                    "log",
+                    "--no-graph",
+                    "--reversed",
+                    "--ignore-working-copy",
+                    "--color",
+                    "never",
+                    "-r",
+                    revset,
+                    "-T",
+                    r#"commit_id.short(7) ++ "\x1f" ++ description ++ "\x1e""#,
+                ],
+            )?,
+            DiffSpec::Git {
+                base,
+                newest: Some(newest),
+            } => git(
+                &self.root,
+                &[
+                    "log",
+                    "--reverse",
+                    "--format=%h%x1f%B%x1e",
+                    &format!("{base}..{newest}"),
+                    "--",
+                ],
+            )?,
+            DiffSpec::Git { newest: None, .. } => return Ok(Vec::new()),
+        };
+        Ok(output
+            .split('\x1e')
+            .filter_map(|record| {
+                let (short, message) = record.trim_start_matches('\n').split_once('\x1f')?;
+                Some(CommitInfo::new(short, message))
+            })
+            .collect())
     }
 
     pub fn diff(&self, spec: &DiffSpec) -> Result<String> {

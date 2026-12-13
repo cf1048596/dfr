@@ -1,6 +1,7 @@
 // posting a review to a GitHub pull request, through the `gh` cli
 
 use crate::diff::{self, LineRef, Side};
+use crate::vcs::CommitInfo;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io::Write;
@@ -38,6 +39,7 @@ pub struct Pr {
     pub number: u64,
     pub title: String,
     pub head_oid: String,
+    pub commits: Vec<CommitInfo>, // oldest first
     // every line in the PR's diff, by path and side, mapped to an id for its hunk:
     // GitHub only takes line comments on these, and a range has to stay in one hunk
     lines: HashMap<(String, LineRef), usize>,
@@ -58,7 +60,7 @@ query($owner: String!, $name: String!) {
       nodes {
         number title headRefName isDraft updatedAt headRefOid
         author { login }
-        commits(last: 1) { nodes { commit { committedDate } } }
+        commits(last: 1) { nodes { commit { committedDate messageHeadline } } }
         reviews(last: 50) { nodes { author { login } state submittedAt commit { oid } } }
       }
     }
@@ -73,7 +75,8 @@ const LIST_JQ: &str = concat!(
     r#"((.commits.nodes | last | .commit.committedDate) // ""), "#,
     r#"([.reviews.nodes[] | select(.state != "PENDING") | "#,
     r#"[(.author.login // "ghost"), .state, (.submittedAt // ""), (.commit.oid // "")] "#,
-    r#"| join("\u001d")] | join("\u001e"))"#,
+    r#"| join("\u001d")] | join("\u001e")), "#,
+    r#"((.commits.nodes | last | .commit.messageHeadline) // "")"#,
     r#"] | join("\u001f")"#,
 );
 
@@ -85,7 +88,8 @@ pub struct PrSummary {
     pub author: String,
     pub updated: i64, // unix seconds
     pub draft: bool,
-    pub mine: bool, // you opened it
+    pub latest_commit: String, // first line of the newest commit's message
+    pub mine: bool,            // you opened it
     pub last_review: Option<LastReview>,
 }
 
@@ -95,6 +99,7 @@ pub struct LastReview {
     pub reviewer: String,
     pub state: String,     // APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED
     pub new_commits: bool, // commits were pushed after it
+    pub commit: String,    // the head it was made on, if GitHub says
 }
 
 // one PR from the list query, fields split on \x1f, reviews on \x1e, review fields on \x1d
@@ -110,6 +115,7 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         head,
         last_commit,
         reviews,
+        latest_commit,
     ] = fields[..]
     else {
         return None;
@@ -141,6 +147,7 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
             } else {
                 commit != head
             },
+            commit: commit.to_string(),
         });
 
     Some(PrSummary {
@@ -150,9 +157,158 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         author: author.to_string(),
         updated: parse_iso_time(updated).unwrap_or(0),
         draft: draft == "true",
+        latest_commit: latest_commit.to_string(),
         mine: !me.is_empty() && author == me,
         last_review,
     })
+}
+
+// what people have already said on a PR
+#[derive(Default)]
+pub struct Discussion {
+    pub threads: Vec<Thread>,    // on lines of the diff, in GitHub's order
+    pub conversation: Vec<Post>, // PR comments and review summaries, oldest first
+}
+
+// a comment on lines and its replies
+pub struct Thread {
+    pub id: u64, // its first comment's, which replies go to
+    pub path: String,
+    pub line: Option<LineRef>, // where it is in the PR's diff now; None once outdated
+    pub original_line: u32,    // where it was written, for outdated ones
+    pub code: Vec<(char, String)>, // the lines it's on, sign and text, as when written
+    pub resolved: bool,
+    pub posts: Vec<Post>, // the comment, then the replies
+}
+
+pub struct Post {
+    pub author: String,
+    pub at: i64,       // unix seconds
+    pub state: String, // for a review: APPROVED, CHANGES_REQUESTED, …; else COMMENTED
+    pub body: String,
+}
+
+const DISCUSSION_QUERY: &str = "
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          path line diffSide isResolved originalLine originalStartLine
+          head: comments(first: 1) { nodes { databaseId diffHunk } }
+          comments(first: 50) { nodes { author { login } body createdAt } }
+        }
+      }
+      comments(first: 100) { nodes { author { login } body createdAt } }
+      reviews(first: 100) { nodes { author { login } state body submittedAt } }
+    }
+  }
+}";
+
+// a T line for each thread followed by P lines for its posts, then C lines for the
+// conversation. fields split on \x1f, newlines in bodies swapped for \x1e
+const DISCUSSION_JQ: &str = concat!(
+    r#"def flat: gsub("\r"; "") | gsub("\n"; "\u001e"); "#,
+    r#".data.repository.pullRequest | "#,
+    r#"(.reviewThreads.nodes[] | "#,
+    r#"(["T", .path, .diffSide, ((.line // "") | tostring), (.isResolved | tostring), "#,
+    r#"((.originalLine // "") | tostring), ((.originalStartLine // "") | tostring), "#,
+    r#"(.head.nodes[0].databaseId // 0 | tostring), (.head.nodes[0].diffHunk // "" | flat)] "#,
+    r#"| join("\u001f")), "#,
+    r#"(.comments.nodes[] | ["P", (.author.login // "ghost"), .createdAt, (.body | flat)] "#,
+    r#"| join("\u001f"))), "#,
+    r#"(.comments.nodes[] | ["C", "COMMENTED", (.author.login // "ghost"), .createdAt, "#,
+    r#"(.body | flat)] | join("\u001f")), "#,
+    r#"(.reviews.nodes[] | select(.body != "" and .state != "PENDING") | "#,
+    r#"["C", .state, (.author.login // "ghost"), (.submittedAt // ""), (.body | flat)] "#,
+    r#"| join("\u001f"))"#,
+);
+
+fn parse_discussion(output: &str) -> Discussion {
+    let mut discussion = Discussion::default();
+    let post = |state: &str, author: &str, at: &str, body: &str| Post {
+        author: author.to_string(),
+        at: parse_iso_time(at).unwrap_or(0),
+        state: state.to_string(),
+        body: tidy_body(&body.replace('\x1e', "\n")),
+    };
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split('\x1f').collect();
+        match fields[..] {
+            [
+                "T",
+                path,
+                side,
+                line,
+                resolved,
+                original,
+                original_start,
+                id,
+                hunk,
+            ] => {
+                let side = if side == "LEFT" { Side::Old } else { Side::New };
+                let original_line: u32 = original.parse().unwrap_or(0);
+                // a range shows all its lines, a single line a few before it too
+                let span = original_start
+                    .parse::<u32>()
+                    .map_or(1, |start| original_line.saturating_sub(start) + 1);
+                let wanted = (span as usize).clamp(MIN_THREAD_CODE, MAX_THREAD_CODE);
+                discussion.threads.push(Thread {
+                    id: id.parse().unwrap_or(0),
+                    path: path.to_string(),
+                    line: line.parse().ok().map(|no| LineRef { side, no }),
+                    original_line,
+                    code: hunk_tail(&hunk.replace('\x1e', "\n"), wanted),
+                    resolved: resolved == "true",
+                    posts: Vec::new(),
+                });
+            }
+            ["P", author, at, body] => {
+                if let Some(thread) = discussion.threads.last_mut() {
+                    thread.posts.push(post("COMMENTED", author, at, body));
+                }
+            }
+            ["C", state, author, at, body] => {
+                discussion.conversation.push(post(state, author, at, body));
+            }
+            _ => {}
+        }
+    }
+    discussion.threads.retain(|thread| !thread.posts.is_empty());
+    discussion.conversation.sort_by_key(|post| post.at);
+    discussion
+}
+
+const MIN_THREAD_CODE: usize = 4;
+const MAX_THREAD_CODE: usize = 15;
+
+// GitHub's hunk for a thread ends on the line it's on: its last few lines
+fn hunk_tail(hunk: &str, wanted: usize) -> Vec<(char, String)> {
+    let lines: Vec<(char, String)> = hunk
+        .lines()
+        .filter(|line| !line.starts_with("@@") && !line.starts_with('\\'))
+        .map(|line| {
+            let mut chars = line.chars();
+            let sign = chars.next().unwrap_or(' ');
+            (sign, chars.as_str().to_string())
+        })
+        .collect();
+    lines[lines.len().saturating_sub(wanted)..].to_vec()
+}
+
+// bots hide markers in <!-- --> comments; they're noise in a terminal
+fn tidy_body(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        rest = match rest[start..].find("-->") {
+            Some(end) => &rest[start + end + 3..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 // a comment on lines of the PR's diff
@@ -217,24 +373,105 @@ impl Gh {
                 "view",
                 &number_arg,
                 "--json",
-                "number,title,headRefOid",
+                "title,headRefOid,commits",
                 "--jq",
-                r#"[.title, .headRefOid] | join("\u001f")"#,
+                // a line for the PR, then one per commit with its newlines swapped out
+                concat!(
+                    r#"([.title, .headRefOid] | join("\u001f")), "#,
+                    r#"(.commits[] | [.oid[0:7], .messageHeadline, "#,
+                    r#"(.messageBody | gsub("\n"; "\u001e"))] | join("\u001f"))"#,
+                ),
             ],
             None,
         )?;
-        let mut fields = info.trim_end().split('\x1f');
+        let mut lines = info.lines();
+        let mut fields = lines.next().unwrap_or_default().split('\x1f');
         let title = fields.next().unwrap_or_default().to_string();
         let head_oid = fields.next().unwrap_or_default().to_string();
+        let commits = lines
+            .filter_map(|line| {
+                let mut fields = line.split('\x1f');
+                let short = fields.next()?;
+                let headline = fields.next().unwrap_or_default();
+                let body = fields.next().unwrap_or_default().replace('\x1e', "\n");
+                Some(CommitInfo::new(short, &format!("{headline}\n{body}")))
+            })
+            .collect();
 
         let diff_text = self.run(&["pr", "diff", &number_arg, "--color", "never"], None)?;
         let pr = Pr {
             number,
             title,
             head_oid,
+            commits,
             lines: diff_lines(&diff_text),
         };
         Ok((pr, diff_text))
+    }
+
+    // the threads, replies and comments already on the PR
+    pub fn discussion(&self, number: u64) -> Result<Discussion> {
+        let output = self.run(
+            &[
+                "api",
+                "graphql",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "-F",
+                &format!("number={number}"),
+                "-f",
+                &format!("query={DISCUSSION_QUERY}"),
+                "--jq",
+                DISCUSSION_JQ,
+            ],
+            None,
+        )?;
+        Ok(parse_discussion(&output))
+    }
+
+    // answer in a thread, after its first comment. returns the reply's url
+    pub fn reply(&self, number: u64, to: u64, body: &str) -> Result<String> {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/comments/{to}/replies");
+        let url = self.run(
+            &[
+                "api",
+                "--method",
+                "POST",
+                &endpoint,
+                "-f",
+                &format!("body={body}"),
+                "--jq",
+                ".html_url",
+            ],
+            None,
+        )?;
+        Ok(url.trim().to_string())
+    }
+
+    // what changed from `base` to `head`, if `head` builds on it. None when the branch
+    // was force-pushed since (or `base` is gone): there's no telling what's new then
+    pub fn since(&self, base: &str, head: &str) -> Result<Option<String>> {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/compare/{base}...{head}");
+        let status = match self.run(&["api", &endpoint, "--jq", ".status"], None) {
+            Ok(status) => status,
+            Err(_) => return Ok(None),
+        };
+        // "ahead": base is an ancestor of head. "identical" can't happen as base != head
+        if status.trim() != "ahead" {
+            return Ok(None);
+        }
+        let diff = self.run(
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.diff",
+                &endpoint,
+            ],
+            None,
+        )?;
+        Ok(Some(diff))
     }
 
     // returns the review's url
@@ -393,6 +630,7 @@ mod tests {
             number: 7,
             title: "t".into(),
             head_oid: "abc".into(),
+            commits: Vec::new(),
             lines: HashMap::new(),
         };
         let new = |no| LineRef {
@@ -440,6 +678,7 @@ mod tests {
                 "head2",
                 "2026-12-14T08:00:00Z",
                 &reviews.join("\x1e"),
+                "add login",
             ]
             .join("\x1f")
         };
@@ -457,6 +696,7 @@ mod tests {
         let last = pr.last_review.unwrap();
         assert!(last.by_me && last.new_commits);
         assert_eq!(last.state, "APPROVED");
+        assert_eq!(last.commit, "head1");
 
         // someone else's, with no commit id: compared by time
         let pr = parse_pr(
@@ -474,6 +714,43 @@ mod tests {
         )
         .unwrap();
         assert!(pr.last_review.is_none());
+    }
+
+    #[test]
+    fn parses_discussion() {
+        let output = [
+            "T\x1fsrc/a.rs\x1fRIGHT\x1f12\x1ffalse\x1f10\x1f9\x1f501\x1f@@ -1,6 +1,7 @@\x1ea\x1e b\x1e c\x1e-d\x1e+e\x1e+f",
+            "P\x1fbob\x1f2026-12-10T16:00:00Z\x1fwhy?\x1e<!-- bot -->second line",
+            "P\x1falice\x1f2026-12-10T17:00:00Z\x1fbecause",
+            "T\x1fsrc/b.rs\x1fLEFT\x1f\x1ftrue\x1f7\x1f\x1f502\x1f@@ -7 +7 @@\x1e-x",
+            "P\x1fbob\x1f2026-12-10T16:00:00Z\x1fold",
+            "C\x1fAPPROVED\x1fbob\x1f2026-12-11T00:00:00Z\x1flgtm",
+            "C\x1fCOMMENTED\x1fcarol\x1f2026-12-09T00:00:00Z\x1ffirst",
+        ]
+        .join("\n");
+        let d = parse_discussion(&output);
+        assert_eq!(d.threads.len(), 2);
+        let first = &d.threads[0];
+        assert_eq!(
+            first.line,
+            Some(LineRef {
+                side: Side::New,
+                no: 12
+            })
+        );
+        assert_eq!(first.posts[0].body, "why?\nsecond line");
+        assert_eq!(first.posts[1].author, "alice");
+        assert_eq!(first.id, 501);
+        // a range of two lines still shows four
+        let code: Vec<String> = first.code.iter().map(|(s, t)| format!("{s}{t}")).collect();
+        assert_eq!(code, [" c", "-d", "+e", "+f"]);
+        let second = &d.threads[1];
+        assert!(second.resolved && second.line.is_none());
+        assert_eq!(second.original_line, 7);
+        assert_eq!(second.code, [('-', "x".to_string())]);
+        // sorted by time
+        assert_eq!(d.conversation[0].author, "carol");
+        assert_eq!(d.conversation[1].state, "APPROVED");
     }
 
     #[test]

@@ -101,6 +101,7 @@ impl App {
     pub fn next_comment(&mut self, forward: bool) {
         let line_comments = &self.line_comments;
         let file_comments = &self.file_comments;
+        let thread_rows = &self.thread_rows;
         let found = {
             let rows = &self.rows;
             let len = rows.len();
@@ -111,7 +112,10 @@ impl App {
                     (self.cursor + len - step) % len
                 };
                 let has = match rows[index] {
-                    Row::Line(f, h, l) => line_comments.contains_key(&(f, h, l)),
+                    Row::Line(f, h, l) => {
+                        line_comments.contains_key(&(f, h, l))
+                            || thread_rows.contains_key(&(f, h, l))
+                    }
                     Row::File(f) => file_comments.contains_key(&f),
                     _ => false,
                 };
@@ -171,6 +175,15 @@ impl App {
             self.collapsed.clear();
         }
         self.rebuild_rows();
+    }
+
+    // others' threads shown under a row
+    pub fn threads_at(&self, row: Row) -> &[usize] {
+        let found = match row {
+            Row::Line(f, h, l) => self.thread_rows.get(&(f, h, l)),
+            _ => None,
+        };
+        found.map_or(&[], Vec::as_slice)
     }
 
     // comments shown under a row

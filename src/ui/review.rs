@@ -1,4 +1,4 @@
-use super::{text, theme};
+use super::{discussion, markdown, text, theme};
 use crate::app::{App, Row};
 use crate::diff::LineKind;
 use crate::review::{Comment, plural};
@@ -12,6 +12,8 @@ const SCROLL_MARGIN: usize = 3;
 const MIN_WIDTH_FOR_SIDEBAR: u16 = 90;
 const HUNK_HEADER: Color = Color::Rgb(110, 130, 175);
 const FILE_BAR_BG: Color = Color::Rgb(24, 68, 88);
+const MAX_COMMIT_LINES: usize = 4;
+const MAX_BODY_LINES: usize = 3;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     app.hits.diff_rows.clear();
@@ -29,8 +31,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    let commits = commit_lines(app, area.width as usize);
+    let [header, commit_area, body] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(commits.len() as u16),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
     render_header(frame, header, app);
+    frame.render_widget(Paragraph::new(commits), commit_area);
 
     let diff_area = if body.width >= MIN_WIDTH_FOR_SIDEBAR {
         let sidebar_width = (body.width / 4).clamp(28, 48);
@@ -46,6 +55,48 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         body
     };
     render_diff(frame, diff_area, app);
+}
+
+// the commits being reviewed, under the title: a few of their first lines, and for a
+// single commit the start of its message too. a blank line after, to set it off the diff
+fn commit_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let commits = &app.commits;
+    if commits.is_empty() {
+        return Vec::new();
+    }
+    let label =
+        |first: bool| Span::styled(if first { " commits  " } else { "          " }, theme::DIM);
+    let text_width = width.saturating_sub(10 + 9);
+    let mut lines = Vec::new();
+
+    // newest last, like the PR's commit list; past MAX the oldest are summed up
+    let skipped = commits.len().saturating_sub(MAX_COMMIT_LINES);
+    if skipped > 0 {
+        lines.push(Line::from(vec![
+            label(true),
+            Span::styled(format!("… {skipped} earlier"), theme::DIM),
+        ]));
+    }
+    for commit in &commits[skipped..] {
+        lines.push(Line::from(vec![
+            label(lines.is_empty()),
+            Span::styled(format!("{:<8} ", commit.short), Color::Yellow),
+            Span::raw(text::truncate(&text::clean(&commit.headline), text_width)),
+        ]));
+    }
+    if let [only] = &commits[..]
+        && !only.body.is_empty()
+    {
+        let body = text::word_wrap(&only.body, text_width);
+        for row in body.iter().take(MAX_BODY_LINES) {
+            lines.push(Line::styled(format!("{}{row}", " ".repeat(19)), theme::DIM));
+        }
+        if body.len() > MAX_BODY_LINES {
+            lines.push(Line::styled(format!("{}…", " ".repeat(19)), theme::DIM));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -74,6 +125,30 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
             },
         ),
     ];
+    // a PR with commits on top of your last review: which part you're looking at
+    if let Some(since) = &app.since_review {
+        let short = &since.base[..since.base.len().min(7)];
+        spans.push(Span::styled("  ·  ", theme::DIM));
+        if app.show_all {
+            spans.push(Span::styled("everything", Style::new().fg(Color::Yellow)));
+            spans.push(Span::styled(" (a: new since your review)", theme::DIM));
+        } else {
+            spans.push(Span::styled(
+                format!("new since your review on {short}"),
+                Style::new().fg(Color::Yellow),
+            ));
+            spans.push(Span::styled(" (a: everything)", theme::DIM));
+        }
+    } else if !app.since_tag.is_empty() {
+        spans.push(Span::styled("  ·  ", theme::DIM));
+        spans.push(Span::styled(app.since_tag, Color::Yellow));
+    }
+    let said = discussion::counts(app);
+    if !said.is_empty() {
+        spans.push(Span::styled("  ·  ", theme::DIM));
+        spans.push(Span::styled(said, discussion::THREAD));
+        spans.push(Span::styled(" (t)", theme::DIM));
+    }
     if app.visual.is_some() {
         let (start, end) = app.selection();
         let lines = app.rows[start..=end]
@@ -293,7 +368,12 @@ fn row_height(app: &App, row: Row, width: usize) -> usize {
         .iter()
         .map(|&i| comment_box_height(&app.comments[i], width.saturating_sub(indent)))
         .sum();
-    own + comments
+    let threads: usize = app
+        .threads_at(row)
+        .iter()
+        .map(|&i| discussion::thread_box(&app.discussion.threads[i], indent, width, 0).len())
+        .sum();
+    own + comments + threads
 }
 
 fn comment_indent(app: &App, row: Row) -> usize {
@@ -306,7 +386,7 @@ fn comment_indent(app: &App, row: Row) -> usize {
 // must agree with comment_box below
 fn comment_box_height(comment: &Comment, width: usize) -> usize {
     let box_width = width.max(10);
-    2 + text::word_wrap(&comment.text, box_width.saturating_sub(3).max(8)).len()
+    2 + markdown::height(&comment.text, box_width.saturating_sub(3).max(8))
 }
 
 fn row_lines(
@@ -321,6 +401,8 @@ fn row_lines(
         Span::styled("▌", theme::ACCENT)
     } else if has_comments {
         Span::styled("●", Color::LightBlue)
+    } else if !app.threads_at(row).is_empty() {
+        Span::styled("◆", discussion::THREAD)
     } else {
         Span::raw(" ")
     };
@@ -443,7 +525,20 @@ fn row_lines(
         }
     };
 
+    // what others said first, then yours
     let indent = comment_indent(app, row);
+    let threads = app.threads_at(row);
+    if !threads.is_empty() {
+        let now = crate::vcs::now();
+        for &index in threads {
+            lines.extend(discussion::thread_box(
+                &app.discussion.threads[index],
+                indent,
+                width,
+                now,
+            ));
+        }
+    }
     for &index in app.comments_at(row) {
         lines.extend(comment_box(&app.comments[index], indent, width));
     }
@@ -465,12 +560,14 @@ fn comment_box(comment: &Comment, indent: usize, width: usize) -> Vec<Line<'stat
         Span::styled(format!("╭{label}"), Style::new().fg(color).bold()),
         Span::styled(top_rule, color),
     ])];
-    for row in text::word_wrap(&comment.text, box_width.saturating_sub(3).max(8)) {
-        lines.push(Line::from(vec![
-            Span::raw(pad.clone()),
-            Span::styled("│ ", color),
-            Span::raw(row),
-        ]));
+    for row in markdown::rows(
+        &comment.text,
+        box_width.saturating_sub(3).max(8),
+        Style::new(),
+    ) {
+        let mut spans = vec![Span::raw(pad.clone()), Span::styled("│ ", color)];
+        spans.extend(row);
+        lines.push(Line::from(spans));
     }
     lines.push(Line::from(vec![
         Span::raw(pad),

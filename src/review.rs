@@ -36,6 +36,8 @@ impl Kind {
 pub enum Anchor {
     File,
     Lines { start: LineRef, end: LineRef },
+    // an answer in someone's thread on the PR: `to` is its first comment's id
+    Reply { to: u64, author: String },
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +48,9 @@ pub struct Comment {
     pub text: String,
     pub location: String,          // "src/x.rs:40-45", fixed when it's written
     pub code: Vec<(char, String)>, // the diff lines it was written on, sign and text
+    // written on a PR's changes since an earlier review: the commit its old side is,
+    // rather than the PR's base. None for the whole diff
+    pub since: Option<String>,
 }
 
 pub struct ExportInfo<'a> {
@@ -164,6 +169,7 @@ mod tests {
             text: "this can panic\n".into(),
             location: "src/x.rs:4".into(),
             code: vec![('+', "    foo.unwrap();".into())],
+            since: None,
         };
         let info = ExportInfo {
             scope: "uncommitted changes",

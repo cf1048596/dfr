@@ -1,5 +1,7 @@
 mod comments;
+mod discussion;
 mod finish;
+mod markdown;
 mod review;
 mod select;
 pub mod text;
@@ -33,6 +35,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match &app.modal {
         Modal::None => {}
         Modal::Help => render_help(frame, app.page),
+        Modal::Discussion => discussion::render(frame, app),
         Modal::ConfirmQuit => render_confirm_quit(frame, app),
         Modal::Editor(editor) => render_editor(frame, editor),
     }
@@ -101,6 +104,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         }
         (Modal::ConfirmQuit, _) => vec![("y", "quit"), ("n", "stay")],
         (Modal::Help, _) => vec![("any key", "close")],
+        (Modal::Discussion, _) => vec![
+            ("j/k", "scroll"),
+            ("n/p", "thread"),
+            ("R", "reply"),
+            ("enter", "show in diff"),
+            ("esc", "close"),
+        ],
         (_, Page::Select) => vec![
             ("j/k", "move"),
             ("enter", "review PR"),
@@ -192,6 +202,10 @@ const HELP_GLOBAL: &[(&str, &str)] = &[
     ("Tab / Shift-Tab", "next / previous step"),
     ("1 2 3 4", "jump to a step"),
     ("r", "reload from the repo"),
+    (
+        "t",
+        "PR: what's been said (n/p thread, R reply, enter show)",
+    ),
     ("q  Ctrl-C", "quit"),
 ];
 
@@ -220,6 +234,14 @@ fn page_help(page: Page) -> &'static [(&'static str, &'static str)] {
             ("e  d  u", "edit / delete comment here, undo delete"),
             ("space", "mark file viewed (folds it, goes to the next)"),
             ("o  z Z", "fold this file / fold all / unfold all"),
+            (
+                "a",
+                "PR: only what's new since your last review / everything",
+            ),
+            (
+                "R",
+                "reply in the thread on this line (sent with your review)",
+            ),
             ("mouse", "wheel scrolls, click a file or line to go there"),
         ],
         Page::Comments => &[

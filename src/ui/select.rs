@@ -118,6 +118,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             + AGE_WIDTH;
         let title_width = width.saturating_sub(fixed).max(10);
         let (status, status_style) = status(pr);
+        let shown_title = text::truncate(&title, title_width);
 
         let line = Line::from(vec![
             Span::styled(if is_cursor { " ▶" } else { "  " }, theme::ACCENT),
@@ -128,9 +129,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             ),
             Span::raw("  "),
             Span::styled(
-                text::pad(&text::truncate(&title, title_width), title_width),
+                shown_title.clone(),
                 if pr.draft { theme::DIM } else { Style::new() },
             ),
+            latest_commit(pr, title_width.saturating_sub(text::width(&shown_title))),
             Span::raw("  "),
             Span::styled(
                 if show_branch {
@@ -204,4 +206,14 @@ fn status(pr: &PrSummary) -> (String, Style) {
     }
     let style = Style::new().fg(color);
     (verdict, if review.by_me { style.bold() } else { style })
+}
+
+// the newest commit's first line after the title, in whatever room it leaves
+fn latest_commit(pr: &PrSummary, room: usize) -> Span<'static> {
+    let latest = pr.latest_commit.trim();
+    if latest.is_empty() || latest == pr.title.trim() || room < 12 {
+        return Span::raw(" ".repeat(room));
+    }
+    let text = text::truncate(&format!("  · {latest}"), room);
+    Span::styled(text::pad(&text, room), theme::DIM)
 }

@@ -20,9 +20,13 @@ impl App {
                     _ => match editor.input.on_key(key, editor.multiline()) {
                         InputResult::Submit => {
                             self.save_editor(*editor);
+                            self.editor_closed();
                             return;
                         }
-                        InputResult::Cancel => return,
+                        InputResult::Cancel => {
+                            self.editor_closed();
+                            return;
+                        }
                         InputResult::Handled | InputResult::Ignored => {}
                     },
                 }
@@ -35,6 +39,36 @@ impl App {
                 }
                 _ => {}
             },
+            Modal::Discussion => {
+                let page = self.half_page().max(1) as usize;
+                let scroll = &mut self.discussion_scroll;
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => *scroll += 1,
+                    KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Char('d') | KeyCode::PageDown | KeyCode::Char(' ') => {
+                        *scroll += page;
+                    }
+                    KeyCode::Char('u') | KeyCode::PageUp => *scroll = scroll.saturating_sub(page),
+                    KeyCode::Char('g') | KeyCode::Home => *scroll = 0,
+                    KeyCode::Char('G') | KeyCode::End => *scroll = usize::MAX, // clamped on draw
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.request_quit();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char(']') | KeyCode::Tab => {
+                        self.move_discussion_cursor(1);
+                    }
+                    KeyCode::Char('p') | KeyCode::Char('[') | KeyCode::BackTab => {
+                        self.move_discussion_cursor(-1);
+                    }
+                    KeyCode::Char('R' | 'r') => return self.reply_from_discussion(),
+                    KeyCode::Enter | KeyCode::Char('o') => return self.jump_to_thread(),
+                    KeyCode::Esc | KeyCode::Char('q' | 't') => return,
+                    _ => {}
+                }
+                if matches!(self.modal, Modal::None) {
+                    self.modal = Modal::Discussion;
+                }
+            }
             // any key closes help, and ? / q / esc do nothing else
             Modal::Help => {
                 if !matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
@@ -72,6 +106,7 @@ impl App {
                 return self.go_to(Page::ALL[c as usize - '1' as usize]);
             }
             KeyCode::Char('r') if !ctrl => return self.reload(),
+            KeyCode::Char('t') if self.page != Page::Select => return self.open_discussion(),
             _ => {}
         }
 
@@ -145,6 +180,8 @@ impl App {
             KeyCode::Char('e') => self.comment_or_edit(),
             KeyCode::Char('d') | KeyCode::Char('x') => self.delete_comment_here(),
             KeyCode::Char('u') => self.undo_delete(),
+            KeyCode::Char('a') => self.toggle_show_all(),
+            KeyCode::Char('R') => self.reply_here(),
             _ => {}
         }
     }
@@ -225,6 +262,17 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        if matches!(self.modal, Modal::Discussion) {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => self.discussion_scroll += WHEEL_STEP as usize,
+                MouseEventKind::ScrollUp => {
+                    self.discussion_scroll =
+                        self.discussion_scroll.saturating_sub(WHEEL_STEP as usize);
+                }
+                _ => {}
+            }
+            return;
+        }
         if !matches!(self.modal, Modal::None) {
             return;
         }

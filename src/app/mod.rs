@@ -128,6 +128,25 @@ pub enum Modal {
     Editor(Box<Editor>),
     ConfirmQuit,
     Help,
+    Discussion, // everything already said on the PR
+}
+
+// a PR you've reviewed before that's had commits added on top since
+pub struct SinceReview {
+    pub base: String,                         // the commit you reviewed
+    pub diff: String,                         // from there to the PR's head
+    pub commits: Vec<crate::vcs::CommitInfo>, // the ones added since, oldest first
+}
+
+// the commits after `base`, which is a full id where the list has short ones
+fn commits_after(commits: &[crate::vcs::CommitInfo], base: &str) -> Vec<crate::vcs::CommitInfo> {
+    match commits
+        .iter()
+        .position(|c| !c.short.is_empty() && base.starts_with(&c.short))
+    {
+        Some(index) => commits[index + 1..].to_vec(),
+        None => commits.to_vec(),
+    }
 }
 
 // where a comment sits in the current diff
@@ -171,6 +190,19 @@ pub struct App {
     // what's being reviewed
     pub target: Option<Target>,
     pub target_label: String,
+    pub commits: Vec<crate::vcs::CommitInfo>, // what it's made of, oldest first
+    pr_diff: String,                          // the whole PR's diff
+    pub since_review: Option<SinceReview>,    // just what's new since your last review
+    pub show_all: bool,                       // show the whole PR even so
+    pub since_note: String,                   // why there's no since_review, if you'd expect one
+    pub since_tag: &'static str,              // the same in a few words, for the header
+    pub discussion: crate::github::Discussion, // what others have said on the PR
+    pub discussion_note: String,              // why there's none, if fetching it failed
+    pub discussion_scroll: usize,
+    pub discussion_cursor: usize, // the thread `R` answers in the `t` view
+    pub discussion_follow: bool,  // scroll to it on the next draw
+    back_to_discussion: bool,     // a reply's editor was opened from the `t` view
+    pub thread_rows: HashMap<(usize, usize, usize), Vec<usize>>, // diff line -> threads on it
 
     // review page
     pub files: Vec<FileDiff>,
@@ -220,6 +252,19 @@ impl App {
             pending: None,
             target: None,
             target_label: String::new(),
+            commits: Vec::new(),
+            pr_diff: String::new(),
+            since_review: None,
+            show_all: false,
+            since_note: String::new(),
+            since_tag: "",
+            discussion: Default::default(),
+            discussion_note: String::new(),
+            discussion_scroll: 0,
+            discussion_cursor: 0,
+            discussion_follow: false,
+            back_to_discussion: false,
+            thread_rows: HashMap::new(),
             files: Vec::new(),
             viewed: HashSet::new(),
             collapsed: HashSet::new(),
@@ -262,6 +307,12 @@ impl App {
 
     fn review_local(&mut self, spec: DiffSpec, label: String) -> Result<()> {
         let text = self.repo.diff(&spec)?;
+        self.since_review = None;
+        self.since_note.clear();
+        self.since_tag = "";
+        self.discussion = Default::default();
+        self.discussion_note.clear();
+        self.commits = self.repo.commits(&spec).unwrap_or_default();
         self.show_diff(&text, false);
         self.target = Some(Target::Local(spec));
         self.target_label = label;
@@ -304,15 +355,77 @@ impl App {
         }
     }
 
-    // fetch a PR's diff from GitHub and review it
+    // fetch a PR's diff from GitHub and review it: if you've reviewed it before and
+    // it's only had commits added since, just those to start with
     fn open_pr(&mut self, number: u64) {
         let same = matches!(self.target, Some(Target::Pr(n)) if n == number);
-        match Gh::new(&self.repo.root).open(number) {
+        let gh = Gh::new(&self.repo.root);
+        match gh.open(number) {
             Ok((pr, text)) => {
-                self.show_diff(&text, same);
+                let reviewed_at = self
+                    .prs
+                    .iter()
+                    .find(|summary| summary.number == number)
+                    .and_then(|summary| summary.last_review.as_ref())
+                    .filter(|review| review.by_me && !review.commit.is_empty())
+                    .map(|review| review.commit.clone())
+                    .filter(|commit| *commit != pr.head_oid);
+                self.since_note.clear();
+                self.since_tag = "";
+                self.since_review = reviewed_at.and_then(|base| {
+                    let short = &base[..base.len().min(7)];
+                    match gh.since(&base, &pr.head_oid) {
+                        Ok(Some(diff)) => Some(SinceReview {
+                            commits: commits_after(&pr.commits, &base),
+                            base,
+                            diff,
+                        }),
+                        Ok(None) => {
+                            self.since_tag = "force-pushed since your review";
+                            self.since_note = format!(
+                                "force-pushed since your review on {short}: showing everything"
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            self.since_tag = "couldn't get what's new since your review";
+                            self.since_note = format!(
+                                "couldn't get the changes since your review on {short}, \
+                                 showing everything: {err:#}"
+                            );
+                            None
+                        }
+                    }
+                });
+                if !same {
+                    self.show_all = false;
+                }
+                self.pr_diff = text;
+                // not worth failing the PR over: say so and carry on without it
+                match gh.discussion(number) {
+                    Ok(discussion) => {
+                        self.discussion = discussion;
+                        self.discussion_note.clear();
+                    }
+                    Err(err) => {
+                        self.discussion = Default::default();
+                        self.discussion_note = format!("couldn't load the discussion: {err:#}");
+                    }
+                }
+                if !same {
+                    self.discussion_scroll = 0;
+                    self.discussion_cursor = 0;
+                }
+                self.discussion_cursor = self
+                    .discussion_cursor
+                    .min(self.discussion.threads.len().saturating_sub(1));
                 self.target_label = format!("#{} {}", pr.number, pr.title);
                 self.target = Some(Target::Pr(number));
                 self.pr = Some(pr);
+                self.show_pr_diff(same);
+                if !self.since_note.is_empty() {
+                    self.status = self.since_note.clone();
+                }
                 self.pr_note.clear();
                 self.dest = Dest::GitHub; // it's a PR, so that's where the review goes
                 if self.page == Page::Select {
@@ -323,8 +436,200 @@ impl App {
         }
     }
 
+    // the PR's changes since your last review, or all of them
+    fn show_pr_diff(&mut self, keep_cursor: bool) {
+        let text = match (&self.since_review, self.show_all) {
+            (Some(since), false) => {
+                self.commits = since.commits.clone();
+                since.diff.clone()
+            }
+            _ => {
+                self.commits = self
+                    .pr
+                    .as_ref()
+                    .map(|pr| pr.commits.clone())
+                    .unwrap_or_default();
+                self.pr_diff.clone()
+            }
+        };
+        self.show_diff(&text, keep_cursor);
+    }
+
+    // threads on lines of the diff on screen. GitHub gives their lines in the PR's
+    // whole diff: new-side lines are the head's, so they're in a since-review diff too,
+    // but old-side ones are the PR base's and only line up in the whole diff
+    fn place_threads(&mut self) {
+        self.thread_rows.clear();
+        let whole = self.viewing_since().is_none();
+        for (index, thread) in self.discussion.threads.iter().enumerate() {
+            let Some(at) = thread.line else { continue };
+            if at.side == crate::diff::Side::Old && !whole {
+                continue;
+            }
+            let Some((f, file)) = self
+                .files
+                .iter()
+                .enumerate()
+                .find(|(_, file)| file.path == thread.path)
+            else {
+                continue;
+            };
+            let found = file.hunks.iter().enumerate().find_map(|(h, hunk)| {
+                let l = hunk.lines.iter().position(|line| line.line_ref() == at)?;
+                Some((f, h, l))
+            });
+            if let Some(key) = found {
+                self.thread_rows.entry(key).or_default().push(index);
+            }
+        }
+    }
+
+    // the diff line a thread is shown under, by its id
+    pub fn thread_row(&self, id: u64) -> Option<(usize, usize, usize)> {
+        let index = self.discussion.threads.iter().position(|t| t.id == id)?;
+        self.thread_rows
+            .iter()
+            .find(|(_, threads)| threads.contains(&index))
+            .map(|(&key, _)| key)
+    }
+
+    // write an answer in a thread: it goes with your review, like your other comments
+    pub fn reply_to_thread(&mut self, index: usize) {
+        let Some(thread) = self.discussion.threads.get(index) else {
+            return;
+        };
+        if thread.id == 0 {
+            self.status = "GitHub didn't say which comment that thread starts with".into();
+            return;
+        }
+        let author = thread.posts[0].author.clone();
+        let no = thread.line.map_or(thread.original_line, |at| at.no);
+        let target = EditTarget::NewComment {
+            path: thread.path.clone(),
+            anchor: Anchor::Reply {
+                to: thread.id,
+                author: author.clone(),
+            },
+            location: format!("{}:{no} (reply to {author})", thread.path),
+            code: thread.code.clone(),
+        };
+        self.open_editor(target);
+    }
+
+    // in the `t` view: n/p between threads
+    pub fn move_discussion_cursor(&mut self, delta: isize) {
+        let len = self.discussion.threads.len();
+        if len == 0 {
+            return;
+        }
+        let at = self.discussion_cursor as isize + delta;
+        self.discussion_cursor = at.clamp(0, len as isize - 1) as usize;
+        self.discussion_follow = true;
+    }
+
+    // `R` there: answer the selected thread, then come back
+    pub fn reply_from_discussion(&mut self) {
+        if self.discussion.threads.is_empty() {
+            self.status = "no threads to reply to".into();
+            self.modal = Modal::Discussion;
+            return;
+        }
+        self.back_to_discussion = true;
+        self.reply_to_thread(self.discussion_cursor);
+        if !matches!(self.modal, Modal::Editor(_)) {
+            self.back_to_discussion = false;
+            self.modal = Modal::Discussion;
+        }
+    }
+
+    // enter there: show the selected thread in the diff
+    pub fn jump_to_thread(&mut self) {
+        let Some(thread) = self.discussion.threads.get(self.discussion_cursor) else {
+            return;
+        };
+        let Some((f, h, l)) = self.thread_row(thread.id) else {
+            self.status =
+                "that thread isn't on a line of this diff (outdated, or press a for everything)"
+                    .into();
+            self.modal = Modal::Discussion;
+            return;
+        };
+        let path = self.files[f].path.clone();
+        if self.collapsed.remove(&path) {
+            self.rebuild_rows();
+        }
+        if let Some(row) = self.rows.iter().position(|&r| r == Row::Line(f, h, l)) {
+            self.cursor = row;
+        }
+        self.visual = None;
+        self.page = Page::Review;
+    }
+
+    // after a reply's editor closes, the `t` view it came from comes back
+    pub fn editor_closed(&mut self) {
+        if std::mem::take(&mut self.back_to_discussion) && matches!(self.modal, Modal::None) {
+            self.modal = Modal::Discussion;
+        }
+    }
+
+    // `R` on the Review page: answer the thread on this line, an open one first
+    pub fn reply_here(&mut self) {
+        let Some(row) = self.cursor_row() else { return };
+        let threads = self.threads_at(row);
+        let pick = threads
+            .iter()
+            .copied()
+            .find(|&i| !self.discussion.threads[i].resolved)
+            .or(threads.first().copied());
+        match pick {
+            Some(index) => self.reply_to_thread(index),
+            None => self.status = "no thread on this line (t lists them all)".into(),
+        }
+    }
+
+    // `t`: everything already said on the PR
+    pub fn open_discussion(&mut self) {
+        if !self.reviewing_pr() {
+            self.status = "only pull requests have a discussion to show".into();
+        } else if !self.discussion_note.is_empty() {
+            self.status = self.discussion_note.clone();
+        } else {
+            self.modal = Modal::Discussion;
+        }
+    }
+
+    // the commit the diff on screen starts from, when it's not the PR's base
+    pub fn viewing_since(&self) -> Option<&str> {
+        match (&self.since_review, self.show_all) {
+            (Some(since), false) => Some(&since.base),
+            _ => None,
+        }
+    }
+
+    // `a`: between what's new since your last review and the whole PR
+    pub fn toggle_show_all(&mut self) {
+        if self.since_review.is_none() {
+            self.status = if !self.since_note.is_empty() {
+                self.since_note.clone()
+            } else if self.reviewing_pr() {
+                "showing the whole PR: there's no review of yours from before newer commits".into()
+            } else {
+                "only for pull requests you've reviewed before".into()
+            };
+            return;
+        }
+        self.show_all = !self.show_all;
+        self.show_pr_diff(false);
+        self.status = if self.show_all {
+            "showing the whole PR".into()
+        } else {
+            "showing only what's new since your last review".into()
+        };
+    }
+
     fn show_diff(&mut self, text: &str, same_target: bool) {
         self.files = diff::parse(text);
+        self.place_threads();
         self.visual = None;
         if !same_target {
             self.cursor = 0;
@@ -373,6 +678,7 @@ impl App {
             }
             Some(Target::Local(spec)) => match self.repo.diff(spec) {
                 Ok(text) => {
+                    self.commits = self.repo.commits(spec).unwrap_or_default();
                     self.show_diff(&text, true);
                     self.status = "reloaded".into();
                 }
@@ -446,6 +752,7 @@ impl App {
 
     pub fn is_outdated(&self, comment: &Comment, pos: Option<Pos>) -> bool {
         match (pos, &comment.anchor) {
+            (_, Anchor::Reply { to, .. }) => !self.discussion.threads.iter().any(|t| t.id == *to),
             (None, _) => true,
             (Some(pos), Anchor::Lines { .. }) => pos.line.is_none(),
             (Some(_), Anchor::File) => false,
@@ -526,6 +833,15 @@ impl App {
         self.visual = None;
         self.target = None;
         self.target_label.clear();
+        self.commits.clear();
+        self.pr_diff.clear();
+        self.since_review = None;
+        self.show_all = false;
+        self.since_note.clear();
+        self.since_tag = "";
+        self.discussion = Default::default();
+        self.discussion_note.clear();
+        self.thread_rows.clear();
         self.pr = None;
         self.pr_note.clear();
         self.dest = Dest::Clipboard;
@@ -604,6 +920,7 @@ impl App {
                     text,
                     location,
                     code,
+                    since: self.viewing_since().map(String::from),
                 });
                 self.visual = None;
                 self.refresh_comments();
@@ -675,6 +992,15 @@ impl App {
                 let file = *file_index.get(comment.path.as_str())?;
                 let line = match &comment.anchor {
                     Anchor::File => None,
+                    // under the thread it answers, wherever that is
+                    Anchor::Reply { to, .. } => self.thread_row(*to).map(|(_, h, l)| (h, l)),
+                    // an old-side line is only the same line in a diff from the same commit
+                    Anchor::Lines { end, .. }
+                        if end.side == crate::diff::Side::Old
+                            && comment.since.as_deref() != self.viewing_since() =>
+                    {
+                        None
+                    }
                     Anchor::Lines { end, .. } => self.files[file]
                         .hunks
                         .iter()
