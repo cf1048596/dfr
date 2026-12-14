@@ -205,6 +205,7 @@ impl App {
         self.target_label = format!("#{} {}", pr.number, pr.title);
         self.target = Some(Target::Pr(number));
         self.pr = Some(pr);
+        self.fit_event();
         self.show_pr_diff(same);
         if !self.since_note.is_empty() {
             self.status = self.since_note.clone();
@@ -223,6 +224,7 @@ impl App {
             if draft.event != Event::Comment {
                 self.event = draft.event;
             }
+            self.fit_event();
             self.refresh_comments();
             self.status =
                 "brought back your review that didn't post: Tab to Finish to try again".into();
@@ -266,6 +268,7 @@ impl App {
             Ok(pr) => {
                 self.pr_note.clear();
                 self.pr = Some(pr);
+                self.fit_event();
             }
             Err(err) => {
                 self.pr = None;

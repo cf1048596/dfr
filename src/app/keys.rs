@@ -227,7 +227,7 @@ impl App {
             app.set_dest(Dest::ALL[(i + delta).rem_euclid(len) as usize]);
         };
         let cycle_event = |app: &mut App, delta: isize| {
-            let all = crate::github::Event::ALL;
+            let all = app.events();
             let i = all.iter().position(|&e| e == app.event).unwrap_or(0) as isize;
             app.event = all[(i + delta).rem_euclid(all.len() as isize) as usize];
         };

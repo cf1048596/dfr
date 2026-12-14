@@ -40,6 +40,7 @@ pub struct Pr {
     pub number: u64,
     pub title: String,
     pub head_oid: String,
+    pub mine: bool,               // you opened it
     pub commits: Vec<CommitInfo>, // oldest first
     // every line in the PR's diff, by path and side, mapped to an id for its hunk:
     // GitHub only takes line comments on these, and a range has to stay in one hunk
@@ -47,6 +48,15 @@ pub struct Pr {
 }
 
 impl Pr {
+    // GitHub won't let you approve or request changes on your own PR (HTTP 422)
+    pub fn events(&self) -> &'static [Event] {
+        if self.mine {
+            &[Event::Comment]
+        } else {
+            &Event::ALL
+        }
+    }
+
     pub fn hunk_of(&self, path: &str, line: LineRef) -> Option<usize> {
         self.lines.get(&(path.to_string(), line)).copied()
     }
@@ -413,15 +423,46 @@ impl Gh {
             })
             .collect();
 
-        let diff_text = self.run(&["pr", "diff", &number_arg, "--color", "never"], None)?;
+        // whether it's yours alongside the diff. if that can't be told, all the
+        // choices stay and GitHub has the last word
+        let (mine, diff_text) = std::thread::scope(|scope| {
+            let mine = scope.spawn(|| self.viewer_did_author(number).unwrap_or(false));
+            let diff = self.run(&["pr", "diff", &number_arg, "--color", "never"], None);
+            (mine.join().unwrap_or(false), diff)
+        });
+        let diff_text = diff_text?;
         let pr = Pr {
             number,
             title,
             head_oid,
+            mine,
             commits,
             lines: diff_lines(&diff_text),
         };
         Ok((pr, diff_text))
+    }
+
+    fn viewer_did_author(&self, number: u64) -> Result<bool> {
+        let output = self.run(
+            &[
+                "api",
+                "graphql",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "-F",
+                &format!("number={number}"),
+                "-f",
+                "query=query($owner: String!, $name: String!, $number: Int!) { \
+                 repository(owner: $owner, name: $name) { \
+                 pullRequest(number: $number) { viewerDidAuthor } } }",
+                "--jq",
+                ".data.repository.pullRequest.viewerDidAuthor",
+            ],
+            None,
+        )?;
+        Ok(output.trim() == "true")
     }
 
     // the threads, replies and comments already on the PR
@@ -687,6 +728,7 @@ mod tests {
             number: 7,
             title: "t".into(),
             head_oid: "abc".into(),
+            mine: false,
             commits: Vec::new(),
             lines: HashMap::new(),
         };

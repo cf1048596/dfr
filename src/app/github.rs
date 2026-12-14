@@ -153,6 +153,18 @@ impl App {
         out
     }
 
+    // what the review can be posted as: only a comment on your own PR
+    pub fn events(&self) -> &'static [Event] {
+        self.pr.as_ref().map_or(&Event::ALL, |pr| pr.events())
+    }
+
+    // back to a comment if the PR doesn't take what was picked
+    pub(super) fn fit_event(&mut self) {
+        if !self.events().contains(&self.event) {
+            self.event = Event::Comment;
+        }
+    }
+
     pub fn review_needs_body(&self) -> bool {
         self.event == Event::RequestChanges
             && self

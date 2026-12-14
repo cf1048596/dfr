@@ -179,8 +179,18 @@ fn render_form(frame: &mut Frame, area: Rect, app: &App) {
             }
 
             let mut event_spans = vec![label(Field::Event, "As")];
+            let allowed = app.events();
             for event in crate::github::Event::ALL {
                 let chosen = event == app.event;
+                if !allowed.contains(&event) {
+                    event_spans.push(Span::raw(" "));
+                    event_spans.push(Span::styled(
+                        format!("○ {}", event.name()),
+                        theme::DIM.crossed_out(),
+                    ));
+                    event_spans.push(Span::raw(" "));
+                    continue;
+                }
                 let style = match (chosen, focus(Field::Event)) {
                     (true, true) => Style::new().fg(Color::Black).bg(theme::ACCENT).bold(),
                     (true, false) => Style::new().fg(theme::ACCENT).bold(),
@@ -192,6 +202,12 @@ fn render_form(frame: &mut Frame, area: Rect, app: &App) {
                 ));
             }
             lines.push(Line::from(event_spans));
+            if allowed.len() < crate::github::Event::ALL.len() && focus(Field::Event) {
+                lines.push(Line::styled(
+                    "             it's your own PR: GitHub only takes comments on those",
+                    theme::DIM,
+                ));
+            }
         }
         _ => {}
     }
