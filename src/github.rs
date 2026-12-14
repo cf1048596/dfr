@@ -72,7 +72,7 @@ query($owner: String!, $name: String!) {
         number title headRefName isDraft updatedAt headRefOid
         author { login }
         commits(last: 1) { nodes { commit { committedDate messageHeadline } } }
-        reviews(last: 50) { nodes { author { login } state submittedAt commit { oid } } }
+        reviews(last: 50) { nodes { author { __typename login } state submittedAt commit { oid } } }
       }
     }
   }
@@ -85,7 +85,8 @@ const LIST_JQ: &str = concat!(
     r#".updatedAt, (.isDraft | tostring), .headRefOid, "#,
     r#"((.commits.nodes | last | .commit.committedDate) // ""), "#,
     r#"([.reviews.nodes[] | select(.state != "PENDING") | "#,
-    r#"[(.author.login // "ghost"), .state, (.submittedAt // ""), (.commit.oid // "")] "#,
+    r#"[(.author.login // "ghost"), .state, (.submittedAt // ""), (.commit.oid // ""), "#,
+    r#"(.author.__typename // "")] "#,
     r#"| join("\u001d")] | join("\u001e")), "#,
     r#"((.commits.nodes | last | .commit.messageHeadline) // "")"#,
     r#"] | join("\u001f")"#,
@@ -102,6 +103,8 @@ pub struct PrSummary {
     pub latest_commit: String, // first line of the newest commit's message
     pub mine: bool,            // you opened it
     pub last_review: Option<LastReview>,
+    // people other than you who've reviewed it, latest first: who a re-review goes to
+    pub reviewers: Vec<String>,
 }
 
 // your latest review if you've reviewed it, otherwise the latest by anyone
@@ -132,23 +135,30 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         return None;
     };
 
-    // (who, state, when, commit) for each submitted review, oldest first. the author's
-    // own "reviews" are just replies to threads, so they don't count
-    let reviews: Vec<[&str; 4]> = reviews
+    // (who, state, when, commit, User or Bot) for each submitted review, oldest first.
+    // the author's own "reviews" are just replies to threads, so they don't count
+    let reviews: Vec<[&str; 5]> = reviews
         .split('\x1e')
         .filter_map(|review| {
             let parts: Vec<&str> = review.split('\x1d').collect();
-            let review: [&str; 4] = parts.try_into().ok()?;
+            let review: [&str; 5] = parts.try_into().ok()?;
             (review[0] != author).then_some(review)
         })
         .collect();
+    // bots can't be asked again through the API, and asking yourself makes no sense
+    let mut reviewers: Vec<String> = Vec::new();
+    for &[who, .., kind] in reviews.iter().rev() {
+        if kind != "Bot" && who != me && who != "ghost" && !reviewers.iter().any(|r| r == who) {
+            reviewers.push(who.to_string());
+        }
+    }
     let last_commit = parse_iso_time(last_commit);
     let last_review = reviews
         .iter()
         .rev()
         .find(|r| !me.is_empty() && r[0] == me)
         .or(reviews.last())
-        .map(|&[reviewer, state, at, commit]| LastReview {
+        .map(|&[reviewer, state, at, commit, _]| LastReview {
             by_me: !me.is_empty() && reviewer == me,
             reviewer: reviewer.to_string(),
             state: state.to_string(),
@@ -171,6 +181,7 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         latest_commit: latest_commit.to_string(),
         mine: !me.is_empty() && author == me,
         last_review,
+        reviewers,
     })
 }
 
@@ -572,6 +583,21 @@ impl Gh {
         Ok(Some(diff))
     }
 
+    // ask people who've reviewed already to look again, as GitHub's re-request button does
+    pub fn request_review(&self, number: u64, reviewers: &[String]) -> Result<()> {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/requested_reviewers");
+        let fields: Vec<String> = reviewers
+            .iter()
+            .map(|login| format!("reviewers[]={login}"))
+            .collect();
+        let mut args = vec!["api", "--method", "POST", &endpoint, "--silent"];
+        for field in &fields {
+            args.extend(["-f", field]);
+        }
+        self.run(&args, None)?;
+        Ok(())
+    }
+
     // returns the review's url
     pub fn post(&self, pr: &Pr, event: Event, body: &str, comments: &[Inline]) -> Result<String> {
         let payload = review_json(pr, event, body, comments);
@@ -764,8 +790,9 @@ mod tests {
 
     #[test]
     fn finds_the_last_review_and_new_commits() {
-        let review =
-            |who: &str, state: &str, at: &str, commit: &str| [who, state, at, commit].join("\x1d");
+        let review = |who: &str, state: &str, at: &str, commit: &str| {
+            [who, state, at, commit, "User"].join("\x1d")
+        };
         let line = |reviews: &[String]| {
             [
                 "12",
@@ -792,6 +819,7 @@ mod tests {
             "me",
         )
         .unwrap();
+        assert_eq!(pr.reviewers, ["bob"]);
         let last = pr.last_review.unwrap();
         assert!(last.by_me && last.new_commits);
         assert_eq!(last.state, "APPROVED");
@@ -813,6 +841,21 @@ mod tests {
         )
         .unwrap();
         assert!(pr.last_review.is_none());
+        assert!(pr.reviewers.is_empty());
+
+        // latest first, once each, and no bots
+        let bot = ["copilot", "COMMENTED", "2026-12-14T08:40:00Z", "", "Bot"].join("\x1d");
+        let pr = parse_pr(
+            &line(&[
+                review("bob", "COMMENTED", "2026-12-14T08:00:00Z", ""),
+                review("carol", "APPROVED", "2026-12-14T08:10:00Z", ""),
+                review("bob", "APPROVED", "2026-12-14T08:20:00Z", ""),
+                bot,
+            ]),
+            "me",
+        )
+        .unwrap();
+        assert_eq!(pr.reviewers, ["bob", "carol"]);
     }
 
     #[test]

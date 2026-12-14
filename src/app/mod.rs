@@ -129,6 +129,7 @@ pub enum Modal {
     None,
     Editor(Box<Editor>),
     ConfirmQuit,
+    ConfirmReReview(u64, Vec<String>), // the PR, and who'd be asked
     Help,
     Discussion, // everything already said on the PR
 }

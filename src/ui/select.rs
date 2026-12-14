@@ -43,7 +43,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(reviewing, Style::new().fg(theme::ACCENT)),
             ]),
             Line::styled(
-                " enter reviews one, r refreshes, / a x filter by author · status is your last review, or the latest by anyone",
+                " enter reviews one, r refreshes, R re-requests review, / a x filter by author · status is your last review, or the latest by anyone",
                 theme::DIM,
             ),
         ]),

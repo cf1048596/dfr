@@ -37,6 +37,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Modal::Help => render_help(frame, app.page),
         Modal::Discussion => discussion::render(frame, app),
         Modal::ConfirmQuit => render_confirm_quit(frame, app),
+        Modal::ConfirmReReview(number, reviewers) => {
+            render_confirm_re_review(frame, *number, reviewers)
+        }
         Modal::Editor(editor) => render_editor(frame, editor),
     }
 }
@@ -112,6 +115,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             hints
         }
         (Modal::ConfirmQuit, _) => vec![("y", "quit"), ("n", "stay")],
+        (Modal::ConfirmReReview(..), _) => vec![("y", "ask again"), ("n", "cancel")],
         (Modal::Help, _) => vec![("any key", "close")],
         (Modal::Discussion, _) => vec![
             ("j/k", "scroll"),
@@ -124,6 +128,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         (_, Page::Select) => vec![
             ("j/k", "move"),
             ("enter", "review PR"),
+            ("R", "re-request review"),
             ("r", "refresh"),
             ("q", "quit"),
         ],
@@ -226,6 +231,10 @@ fn page_help(page: Page) -> &'static [(&'static str, &'static str)] {
             ("j k  ↑ ↓", "move"),
             ("enter", "review this pull request"),
             ("r", "refresh the list"),
+            (
+                "R",
+                "ask everyone who's reviewed this PR to review it again",
+            ),
             ("/", "filter by author: alice bob -dependabot"),
             ("a", "only this PR's author (again shows everyone)"),
             ("x", "hide this PR's author"),
@@ -320,6 +329,34 @@ fn render_confirm_quit(frame: &mut Frame, app: &App) {
     let area = centered(frame.area(), 80, 6);
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(popup_block("Quit?")), area);
+}
+
+fn render_confirm_re_review(frame: &mut Frame, number: u64, reviewers: &[String]) {
+    let who = text::word_wrap(&reviewers.join(", "), 72);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::raw(format!("  Ask for another review on #{number} from:")),
+    ];
+    lines.extend(
+        who.into_iter()
+            .map(|line| Line::styled(format!("    {line}"), Color::Cyan)),
+    );
+    lines.extend([
+        Line::raw(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("y", Style::new().fg(theme::KEY).bold()),
+            Span::raw(" ask again    "),
+            Span::styled("n", Style::new().fg(theme::KEY).bold()),
+            Span::raw(" cancel"),
+        ]),
+    ]);
+    let area = centered(frame.area(), 80, lines.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(popup_block("Re-request review?")),
+        area,
+    );
 }
 
 fn render_editor(frame: &mut Frame, editor: &Editor) {

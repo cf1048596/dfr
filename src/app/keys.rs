@@ -70,6 +70,13 @@ impl App {
                     self.modal = Modal::Discussion;
                 }
             }
+            Modal::ConfirmReReview(number, reviewers) => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => self.re_request_review(number, reviewers),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.request_quit();
+                }
+                _ => {}
+            },
             // any key closes help, and ? / q / esc do nothing else
             Modal::Help => {
                 if !matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
@@ -134,6 +141,7 @@ impl App {
             KeyCode::Char('/') => self.open_editor(EditTarget::AuthorFilter),
             KeyCode::Char('a') => self.only_cursor_author(),
             KeyCode::Char('x') => self.hide_cursor_author(),
+            KeyCode::Char('R') => self.confirm_re_review(),
             KeyCode::Esc => self.set_author_filter(Default::default()),
             _ => {}
         }

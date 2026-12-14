@@ -19,6 +19,7 @@ pub enum Done {
     LookedUp(u64, Result<Pr>),
     Posted(u64, Posted),
     Chatted(u64, String, Result<(String, Result<Discussion>)>),
+    ReRequested(u64, Vec<String>, Result<()>),
 }
 
 pub struct Opened {
@@ -64,6 +65,7 @@ impl App {
             Done::LookedUp(number, result) => self.pr_looked_up(number, result),
             Done::Posted(number, posted) => self.review_posted(number, posted),
             Done::Chatted(number, body, result) => self.chat_sent(number, body, result),
+            Done::ReRequested(number, who, result) => self.re_requested(number, who, result),
         }
     }
 
@@ -453,6 +455,33 @@ impl App {
                 }
             }
         }
+    }
+
+    // `R` on the PR list: make sure before pinging anyone
+    pub(super) fn confirm_re_review(&mut self) {
+        let Some(pr) = self.selected_pr() else {
+            return;
+        };
+        if pr.reviewers.is_empty() {
+            self.status = format!("nobody's reviewed #{} yet: no one to ask again", pr.number);
+            return;
+        }
+        self.modal = super::Modal::ConfirmReReview(pr.number, pr.reviewers.clone());
+    }
+
+    pub(super) fn re_request_review(&mut self, number: u64, reviewers: Vec<String>) {
+        self.status = format!("asking for a re-review on #{number}…");
+        self.spawn(format!("re-requesting #{number}"), move |gh| {
+            let result = gh.request_review(number, &reviewers);
+            Done::ReRequested(number, reviewers, result)
+        });
+    }
+
+    fn re_requested(&mut self, number: u64, reviewers: Vec<String>, result: Result<()>) {
+        self.status = match result {
+            Ok(()) => format!("✓ asked {} to review #{number} again", reviewers.join(", ")),
+            Err(err) => format!("couldn't re-request review on #{number}: {err:#}"),
+        };
     }
 
     // what quitting now would lose
