@@ -478,6 +478,16 @@ impl App {
     }
 
     fn re_requested(&mut self, number: u64, reviewers: Vec<String>, result: Result<()>) {
+        // GitHub lists them as asked now; show it without waiting for a refresh
+        if result.is_ok()
+            && let Some(pr) = self.prs.iter_mut().find(|pr| pr.number == number)
+        {
+            for who in &reviewers {
+                if !pr.requested.contains(who) {
+                    pr.requested.push(who.clone());
+                }
+            }
+        }
         self.status = match result {
             Ok(()) => format!("✓ asked {} to review #{number} again", reviewers.join(", ")),
             Err(err) => format!("couldn't re-request review on #{number}: {err:#}"),

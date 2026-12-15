@@ -73,6 +73,9 @@ query($owner: String!, $name: String!) {
         author { login }
         commits(last: 1) { nodes { commit { committedDate messageHeadline } } }
         reviews(last: 50) { nodes { author { __typename login } state submittedAt commit { oid } } }
+        reviewRequests(first: 20) {
+          nodes { requestedReviewer { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { combinedSlug } } }
+        }
       }
     }
   }
@@ -88,6 +91,8 @@ const LIST_JQ: &str = concat!(
     r#"[(.author.login // "ghost"), .state, (.submittedAt // ""), (.commit.oid // ""), "#,
     r#"(.author.__typename // "")] "#,
     r#"| join("\u001d")] | join("\u001e")), "#,
+    r#"([.reviewRequests.nodes[] | .requestedReviewer | (.login // .combinedSlug)] "#,
+    r#"| map(select(. != null)) | join("\u001e")), "#,
     r#"((.commits.nodes | last | .commit.messageHeadline) // "")"#,
     r#"] | join("\u001f")"#,
 );
@@ -105,6 +110,9 @@ pub struct PrSummary {
     pub last_review: Option<LastReview>,
     // people other than you who've reviewed it, latest first: who a re-review goes to
     pub reviewers: Vec<String>,
+    // who else has been asked to review and hasn't yet: logins, and org/team for teams
+    pub requested: Vec<String>,
+    pub asked_me: bool, // you've been asked, by name rather than through a team
 }
 
 // your latest review if you've reviewed it, otherwise the latest by anyone
@@ -116,7 +124,8 @@ pub struct LastReview {
     pub commit: String,    // the head it was made on, if GitHub says
 }
 
-// one PR from the list query, fields split on \x1f, reviews on \x1e, review fields on \x1d
+// one PR from the list query, fields split on \x1f, reviews and requested reviewers on
+// \x1e, review fields on \x1d
 fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
     let fields: Vec<&str> = line.split('\x1f').collect();
     let [
@@ -129,6 +138,7 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         head,
         last_commit,
         reviews,
+        requested,
         latest_commit,
     ] = fields[..]
     else {
@@ -182,6 +192,12 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         mine: !me.is_empty() && author == me,
         last_review,
         reviewers,
+        asked_me: !me.is_empty() && requested.split('\x1e').any(|who| who == me),
+        requested: requested
+            .split('\x1e')
+            .filter(|who| !who.is_empty() && *who != me)
+            .map(str::to_string)
+            .collect(),
     })
 }
 
@@ -793,7 +809,7 @@ mod tests {
         let review = |who: &str, state: &str, at: &str, commit: &str| {
             [who, state, at, commit, "User"].join("\x1d")
         };
-        let line = |reviews: &[String]| {
+        let line_asking = |reviews: &[String], requested: &str| {
             [
                 "12",
                 "Add login",
@@ -804,10 +820,12 @@ mod tests {
                 "head2",
                 "2026-12-14T08:00:00Z",
                 &reviews.join("\x1e"),
+                requested,
                 "add login",
             ]
             .join("\x1f")
         };
+        let line = |reviews: &[String]| line_asking(reviews, "");
 
         // mine is picked over a newer one by someone else, and it was on an old commit
         let pr = parse_pr(
@@ -856,6 +874,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pr.reviewers, ["bob", "carol"]);
+        assert!(pr.requested.is_empty() && !pr.asked_me);
+
+        // people and teams asked to review who haven't yet
+        let pr = parse_pr(&line_asking(&[], "me\x1eacme/backend"), "me").unwrap();
+        assert_eq!(pr.requested, ["acme/backend"]);
+        assert!(pr.asked_me);
     }
 
     #[test]

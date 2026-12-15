@@ -12,6 +12,7 @@ const AUTHOR_WIDTH: usize = 14;
 const AGE_WIDTH: usize = 9;
 const BRANCH_WIDTH: usize = 22;
 const STATUS_WIDTH: usize = 36;
+const ASKED_WIDTH: usize = 18;
 // below this the branch column goes, so titles stay readable
 const WIDTH_FOR_BRANCH: usize = 130;
 
@@ -43,7 +44,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(reviewing, Style::new().fg(theme::ACCENT)),
             ]),
             Line::styled(
-                " enter reviews one, r refreshes, R re-requests review, / a x filter by author · status is your last review, or the latest by anyone",
+                " enter reviews one, r refreshes, R re-requests review, / a x filter by author · ⧗ who's been asked to review · status is your last review, or the latest by anyone",
                 theme::DIM,
             ),
         ]),
@@ -123,11 +124,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             + branch_width
             + AUTHOR_WIDTH
             + 1
+            + ASKED_WIDTH
+            + 1
             + STATUS_WIDTH
             + 1
             + AGE_WIDTH;
         let title_width = width.saturating_sub(fixed).max(10);
         let (status, status_style) = status(pr);
+        let (asked, asked_style) = asked(pr);
         let shown_title = text::truncate(&title, title_width);
 
         let line = Line::from(vec![
@@ -155,6 +159,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(
                 text::pad(&text::truncate(&pr.author, AUTHOR_WIDTH), AUTHOR_WIDTH),
                 Color::Cyan,
+            ),
+            Span::raw(" "),
+            Span::styled(
+                text::pad(&text::truncate(&asked, ASKED_WIDTH), ASKED_WIDTH),
+                asked_style,
             ),
             Span::raw(" "),
             Span::styled(
@@ -216,6 +225,24 @@ fn status(pr: &PrSummary) -> (String, Style) {
     }
     let style = Style::new().fg(color);
     (verdict, if review.by_me { style.bold() } else { style })
+}
+
+// who's been asked to review and hasn't yet, you first: "⧗ you, bob", "⧗ acme/backend"
+fn asked(pr: &PrSummary) -> (String, Style) {
+    if pr.requested.is_empty() && !pr.asked_me {
+        return (String::new(), Style::new());
+    }
+    let mut who: Vec<&str> = Vec::new();
+    if pr.asked_me {
+        who.push("you");
+    }
+    who.extend(pr.requested.iter().map(String::as_str));
+    let style = if pr.asked_me {
+        Style::new().fg(theme::ACCENT).bold()
+    } else {
+        Style::new().fg(Color::LightCyan)
+    };
+    (format!("⧗ {}", who.join(", ")), style)
 }
 
 // the newest commit's first line after the title, in whatever room it leaves
