@@ -239,6 +239,7 @@ fn page_help(page: Page) -> &'static [(&'static str, &'static str)] {
             ("a", "only this PR's author (again shows everyone)"),
             ("x", "hide this PR's author"),
             ("esc", "clear the author filter"),
+            ("y", "copy the jj change id of the PR's head, to jj new it"),
             ("g G", "top / bottom"),
             ("mouse", "click a PR, click again to open it"),
         ],
@@ -258,6 +259,10 @@ fn page_help(page: Page) -> &'static [(&'static str, &'static str)] {
             ("e  d  u", "edit / delete comment here, undo delete"),
             ("space", "mark file viewed (folds it, goes to the next)"),
             ("o  z Z", "fold this file / fold all / unfold all"),
+            (
+                "y",
+                "copy the jj change id of the newest commit, to jj new it",
+            ),
             (
                 "a",
                 "PR: only what's new since your last review / everything",

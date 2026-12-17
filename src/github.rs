@@ -106,6 +106,8 @@ pub struct PrSummary {
     pub updated: i64, // unix seconds
     pub draft: bool,
     pub latest_commit: String, // first line of the newest commit's message
+    pub head: String,          // the newest commit's id
+    pub change: String,        // its jj change id, if jj has it
     pub mine: bool,            // you opened it
     pub last_review: Option<LastReview>,
     // people other than you who've reviewed it, latest first: who a re-review goes to
@@ -189,6 +191,8 @@ fn parse_pr(line: &str, me: &str) -> Option<PrSummary> {
         updated: parse_iso_time(updated).unwrap_or(0),
         draft: draft == "true",
         latest_commit: latest_commit.to_string(),
+        head: head.to_string(),
+        change: String::new(),
         mine: !me.is_empty() && author == me,
         last_review,
         reviewers,
@@ -430,7 +434,7 @@ impl Gh {
                 // a line for the PR, then one per commit with its newlines swapped out
                 concat!(
                     r#"([.title, .headRefOid] | join("\u001f")), "#,
-                    r#"(.commits[] | [.oid[0:7], .messageHeadline, "#,
+                    r#"(.commits[] | [.oid, .messageHeadline, "#,
                     r#"(.messageBody | gsub("\n"; "\u001e"))] | join("\u001f"))"#,
                 ),
             ],
@@ -443,10 +447,10 @@ impl Gh {
         let commits = lines
             .filter_map(|line| {
                 let mut fields = line.split('\x1f');
-                let short = fields.next()?;
+                let id = fields.next()?;
                 let headline = fields.next().unwrap_or_default();
                 let body = fields.next().unwrap_or_default().replace('\x1e', "\n");
-                Some(CommitInfo::new(short, &format!("{headline}\n{body}")))
+                Some(CommitInfo::new(id, &format!("{headline}\n{body}")))
             })
             .collect();
 

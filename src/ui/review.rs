@@ -66,7 +66,10 @@ fn commit_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     let label =
         |first: bool| Span::styled(if first { " commits  " } else { "          " }, theme::DIM);
-    let text_width = width.saturating_sub(10 + 9);
+    // jj's change ids ahead of the commit ids, when jj has them, to `jj new` one
+    let changes = commits.iter().any(|c| !c.change.is_empty());
+    let indent = 10 + 9 + if changes { 9 } else { 0 };
+    let text_width = width.saturating_sub(indent);
     let mut lines = Vec::new();
 
     // newest last, like the PR's commit list; past MAX the oldest are summed up
@@ -78,21 +81,32 @@ fn commit_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         ]));
     }
     for commit in &commits[skipped..] {
-        lines.push(Line::from(vec![
-            label(lines.is_empty()),
-            Span::styled(format!("{:<8} ", commit.short), Color::Yellow),
-            Span::raw(text::truncate(&text::clean(&commit.headline), text_width)),
-        ]));
+        let mut line = vec![label(lines.is_empty())];
+        if changes {
+            line.push(Span::styled(
+                format!("{:<8} ", commit.change),
+                Color::Magenta,
+            ));
+        }
+        line.push(Span::styled(format!("{:<8} ", commit.short), Color::Yellow));
+        line.push(Span::raw(text::truncate(
+            &text::clean(&commit.headline),
+            text_width,
+        )));
+        lines.push(Line::from(line));
     }
     if let [only] = &commits[..]
         && !only.body.is_empty()
     {
         let body = text::word_wrap(&only.body, text_width);
         for row in body.iter().take(MAX_BODY_LINES) {
-            lines.push(Line::styled(format!("{}{row}", " ".repeat(19)), theme::DIM));
+            lines.push(Line::styled(
+                format!("{}{row}", " ".repeat(indent)),
+                theme::DIM,
+            ));
         }
         if body.len() > MAX_BODY_LINES {
-            lines.push(Line::styled(format!("{}…", " ".repeat(19)), theme::DIM));
+            lines.push(Line::styled(format!("{}…", " ".repeat(indent)), theme::DIM));
         }
     }
     lines.push(Line::raw(""));

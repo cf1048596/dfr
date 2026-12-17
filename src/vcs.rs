@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ impl Vcs {
     }
 }
 
+#[derive(Clone)]
 pub struct Repo {
     pub vcs: Vcs,
     pub root: PathBuf,
@@ -39,23 +41,30 @@ pub enum DiffSpec {
 // a commit in what's being reviewed, for the header over the diff
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommitInfo {
-    pub short: String,
+    pub id: String,     // the full commit id
+    pub short: String,  // its first 7
+    pub change: String, // its jj change id, if jj has the commit (for `jj new`)
     pub headline: String,
     pub body: String,
 }
 
 impl CommitInfo {
     // split a full message into its first line and the rest
-    pub fn new(short: &str, message: &str) -> Self {
+    pub fn new(id: &str, message: &str) -> Self {
         let message = message.trim();
         let (headline, body) = message.split_once('\n').unwrap_or((message, ""));
         CommitInfo {
-            short: short.to_string(),
+            id: id.to_string(),
+            short: id[..id.len().min(7)].to_string(),
+            change: String::new(),
             headline: headline.trim().to_string(),
             body: body.trim().to_string(),
         }
     }
 }
+
+// how long a change id is shown: like `jj log`, long enough to stay unique for a while
+const CHANGE_ID_LEN: usize = 8;
 
 pub fn open(path: &Path, force: Option<Vcs>) -> Result<Repo> {
     let (vcs, root) = find_repo_root(path, force)?;
@@ -130,7 +139,9 @@ impl Repo {
                     "-r",
                     revset,
                     "-T",
-                    r#"commit_id.short(7) ++ "\x1f" ++ description ++ "\x1e""#,
+                    &format!(
+                        r#"commit_id ++ "\x1d" ++ change_id.shortest({CHANGE_ID_LEN}) ++ "\x1f" ++ description ++ "\x1e""#
+                    ),
                 ],
             )?,
             DiffSpec::Git {
@@ -141,7 +152,7 @@ impl Repo {
                 &[
                     "log",
                     "--reverse",
-                    "--format=%h%x1f%B%x1e",
+                    "--format=%H%x1f%B%x1e",
                     &format!("{base}..{newest}"),
                     "--",
                 ],
@@ -151,10 +162,65 @@ impl Repo {
         Ok(output
             .split('\x1e')
             .filter_map(|record| {
-                let (short, message) = record.trim_start_matches('\n').split_once('\x1f')?;
-                Some(CommitInfo::new(short, message))
+                let (ids, message) = record.trim_start_matches('\n').split_once('\x1f')?;
+                let (id, change) = ids.split_once('\x1d').unwrap_or((ids, ""));
+                let mut commit = CommitInfo::new(id, message);
+                commit.change = change.to_string();
+                Some(commit)
             })
             .collect())
+    }
+
+    // jj's change ids for these commit ids, for the ones jj has (a PR's commits once
+    // `jj git fetch` has brought them in). nothing outside jj
+    pub fn change_ids<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
+        let mut revset: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|id| format!("present({id})"))
+            .collect();
+        revset.sort();
+        revset.dedup();
+        if self.vcs != Vcs::Jj || revset.is_empty() {
+            return HashMap::new();
+        }
+        let template =
+            format!(r#"commit_id ++ " " ++ change_id.shortest({CHANGE_ID_LEN}) ++ "\n""#);
+        let output = jj(
+            &self.root,
+            &[
+                "log",
+                "--no-graph",
+                "--ignore-working-copy",
+                "--color",
+                "never",
+                "-r",
+                &revset.join(" | "),
+                "-T",
+                &template,
+            ],
+        );
+        output
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (id, change) = line.split_once(' ')?;
+                Some((id.to_string(), change.to_string()))
+            })
+            .collect()
+    }
+
+    // fill in the change ids of commits that came from GitHub
+    pub fn fill_change_ids(&self, commits: &mut [CommitInfo]) {
+        let changes = self.change_ids(commits.iter().map(|c| c.id.as_str()));
+        for commit in commits {
+            if let Some(change) = changes.get(&commit.id) {
+                commit.change = change.clone();
+            }
+        }
     }
 
     pub fn diff(&self, spec: &DiffSpec) -> Result<String> {

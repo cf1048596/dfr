@@ -588,6 +588,20 @@ impl App {
     }
 
     // `a`: between what's new since your last review and the whole PR
+    // `y`: put a change id on the clipboard, to `jj new` it
+    pub(super) fn copy_change(&mut self, change: &str, what: &str) {
+        self.status = if self.repo.vcs != crate::vcs::Vcs::Jj {
+            "change ids are jj's: this isn't a jj repo (or --git forced git)".into()
+        } else if change.is_empty() {
+            format!("jj doesn't have {what}'s commits yet: jj git fetch, then r to reload")
+        } else {
+            match crate::clipboard::copy(change) {
+                Ok(how) => format!("✓ copied {change} ({what}) with {how}: jj new {change}"),
+                Err(err) => format!("couldn't copy {change}: {err:#}"),
+            }
+        };
+    }
+
     pub fn toggle_show_all(&mut self) {
         if self.since_review.is_none() {
             self.status = if !self.since_note.is_empty() {

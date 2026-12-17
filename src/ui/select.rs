@@ -44,7 +44,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(reviewing, Style::new().fg(theme::ACCENT)),
             ]),
             Line::styled(
-                " enter reviews one, r refreshes, R re-requests review, / a x filter by author · ⧗ who's been asked to review · status is your last review, or the latest by anyone",
+                " enter reviews one, r refreshes, R re-requests review, / a x filter by author, y copies the jj change id · ⧗ who's been asked to review · status is your last review, or the latest by anyone",
                 theme::DIM,
             ),
         ]),
@@ -87,6 +87,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .map(|&i| app.prs[i].number.to_string().len() + 1)
         .max()
         .unwrap_or(4);
+    // the head's jj change id after the number, when jj has any of them
+    let change_width = if app.shown.iter().any(|&i| !app.prs[i].change.is_empty()) {
+        9
+    } else {
+        0
+    };
     let open_number = match app.target {
         Some(Target::Pr(number)) => Some(number),
         _ => None,
@@ -119,6 +125,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         let fixed = 2
             + 2
             + number_width
+            + change_width
             + 2
             + 2
             + branch_width
@@ -140,6 +147,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(
                 format!("{:<number_width$}", format!("#{}", pr.number)),
                 Style::new().fg(Color::Yellow).bold(),
+            ),
+            Span::styled(
+                if change_width > 0 {
+                    format!(" {:<8}", pr.change)
+                } else {
+                    String::new()
+                },
+                Color::Magenta,
             ),
             Span::raw("  "),
             Span::styled(

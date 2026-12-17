@@ -83,7 +83,17 @@ impl App {
         if self.prs.is_empty() {
             self.prs_note = "loading open pull requests…".into();
         }
-        self.spawn("loading PRs".into(), |gh| Done::Prs(gh.list()));
+        let repo = self.repo.clone();
+        self.spawn("loading PRs".into(), move |gh| {
+            let mut prs = gh.list();
+            if let Ok(prs) = &mut prs {
+                let changes = repo.change_ids(prs.iter().map(|pr| pr.head.as_str()));
+                for pr in prs {
+                    pr.change = changes.get(&pr.head).cloned().unwrap_or_default();
+                }
+            }
+            Done::Prs(prs)
+        });
     }
 
     fn prs_loaded(&mut self, result: Result<Vec<PrSummary>>) {
@@ -122,11 +132,13 @@ impl App {
             .map(|review| review.commit.clone());
         self.opening = Some(number);
         self.status = format!("loading #{number}…");
+        let repo = self.repo.clone();
         self.spawn(format!("opening #{number}"), move |gh| {
             // the discussion alongside the rest, as neither needs the other
             let opened = std::thread::scope(|scope| {
                 let discussion = scope.spawn(|| gh.discussion(number));
-                let (pr, diff) = gh.open(number)?;
+                let (mut pr, diff) = gh.open(number)?;
+                repo.fill_change_ids(&mut pr.commits);
                 let since = reviewed_at.filter(|base| *base != pr.head_oid).map(|base| {
                     let diff = gh.since(&base, &pr.head_oid);
                     (base, diff)

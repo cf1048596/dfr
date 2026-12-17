@@ -9,6 +9,8 @@
 3. **Comments**: check what you wrote: edit, delete, or jump back to the line.
 4. **Finish**: add an optional summary, pick where it goes (the PR, clipboard, a file, or print to the terminal), and press `enter` to confirm. A PR review is set to post to that PR already. Once it's sent you're back on the PR list, which reloads to show your review.
 
+In a jj repo, PRs and commits also show their jj **change id** (magenta), so you can `jj new <id>` to check one out and run it. A PR's commits only have one once jj has them: `jj git fetch`, then `r`.
+
 The bottom bar always shows the keys for the page you're on, and `?` lists all of them.
 
 ## Install
@@ -55,6 +57,7 @@ dfr  -r main..feature        # review a git range, or any jj revset, instead
 | `a` | only PRs by this PR's author (press again to show everyone) |
 | `x` | hide PRs by this PR's author |
 | `esc` | clear the author filter |
+| `y` | copy the jj change id of the PR's head |
 
 | Review | |
 |---|---|
@@ -65,6 +68,7 @@ dfr  -r main..feature        # review a git range, or any jj revset, instead
 | `C` | comment on the whole file |
 | `space` | mark file viewed |
 | `d` `u` | delete comment / undo |
+| `y` | copy the jj change id of the newest commit |
 
 In the comment box, `enter` saves, `alt+enter` (or `ctrl+j`) adds a new line, `tab` changes the kind (note, suggestion, issue, question), and `esc` cancels.
 

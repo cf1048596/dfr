@@ -142,6 +142,12 @@ impl App {
             KeyCode::Char('a') => self.only_cursor_author(),
             KeyCode::Char('x') => self.hide_cursor_author(),
             KeyCode::Char('R') => self.confirm_re_review(),
+            KeyCode::Char('y') => {
+                if let Some(pr) = self.selected_pr() {
+                    let (change, what) = (pr.change.clone(), format!("#{}", pr.number));
+                    self.copy_change(&change, &what);
+                }
+            }
             KeyCode::Esc => self.set_author_filter(Default::default()),
             _ => {}
         }
@@ -195,6 +201,14 @@ impl App {
             KeyCode::Char('d') | KeyCode::Char('x') => self.delete_comment_here(),
             KeyCode::Char('u') => self.undo_delete(),
             KeyCode::Char('a') => self.toggle_show_all(),
+            KeyCode::Char('y') => {
+                let change = self.commits.last().map(|c| c.change.clone());
+                let what = match &self.pr {
+                    Some(pr) => format!("#{}", pr.number),
+                    None => self.target_label.clone(),
+                };
+                self.copy_change(&change.unwrap_or_default(), &what);
+            }
             KeyCode::Char('R') => self.reply_here(),
             _ => {}
         }
