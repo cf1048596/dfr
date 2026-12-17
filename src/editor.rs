@@ -31,8 +31,9 @@ impl TextInput {
 
         match key.code {
             KeyCode::Esc => return InputResult::Cancel,
-            // alt/shift-enter or ctrl-j add a line, plain enter saves
-            KeyCode::Enter if multiline && (alt || shift) => self.insert("\n"),
+            // ctrl-j (or shift-enter, where the terminal reports it) adds a line,
+            // plain enter saves
+            KeyCode::Enter if multiline && shift => self.insert("\n"),
             KeyCode::Char('j') if ctrl && multiline => self.insert("\n"),
             KeyCode::Enter => return InputResult::Submit,
             KeyCode::Char('s') if ctrl => return InputResult::Submit,
@@ -190,7 +191,10 @@ mod tests {
         input.on_key(key(KeyCode::Left), true);
         input.on_key(key(KeyCode::Char('X')), true);
         assert_eq!(input.text, "hellXo");
-        input.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), true);
+        input.on_key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            true,
+        );
         input.on_key(key(KeyCode::Char('é')), true);
         assert_eq!(input.text, "hellX\néo");
         // up keeps the column: one char in, so backspace eats the 'h'

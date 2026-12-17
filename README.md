@@ -70,7 +70,7 @@ dfr  -r main..feature        # review a git range, or any jj revset, instead
 | `d` `u` | delete comment / undo |
 | `y` | copy the jj change id of the newest commit |
 
-In the comment box, `enter` saves, `alt+enter` (or `ctrl+j`) adds a new line, `tab` changes the kind (note, suggestion, issue, question), and `esc` cancels.
+In the comment box, `enter` saves, `ctrl+j` adds a new line, `tab` changes the kind (note, suggestion, issue, question), and `esc` cancels.
 
 ## Posting to the PR
 

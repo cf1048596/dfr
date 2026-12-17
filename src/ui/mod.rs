@@ -106,7 +106,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         (Modal::Editor(editor), _) => {
             let mut hints = vec![("enter", "save")];
             if editor.multiline() {
-                hints.push(("alt+enter", "new line"));
+                hints.push(("ctrl+j", "new line"));
             }
             if editor.has_kind() {
                 hints.push(("tab", "kind"));
@@ -482,10 +482,7 @@ fn render_editor(frame: &mut Frame, editor: &Editor) {
         Span::raw(" save   "),
     ];
     if editor.multiline() {
-        help.push(Span::styled(
-            "alt+enter",
-            Style::new().fg(theme::KEY).bold(),
-        ));
+        help.push(Span::styled("ctrl+j", Style::new().fg(theme::KEY).bold()));
         help.push(Span::raw(" new line   "));
     }
     help.push(Span::styled("esc", Style::new().fg(theme::KEY).bold()));
